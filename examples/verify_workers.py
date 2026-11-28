@@ -15,13 +15,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from orchestrator.config import OrchestratorConfig  # noqa: E402
+from orchestrator.config import load_config  # noqa: E402
 from orchestrator.factory import build_workers  # noqa: E402
 from orchestrator.models import ReviewReport, WorkerRequest, WorkerRole  # noqa: E402
 from orchestrator.prompts import REVIEW_SCHEMA  # noqa: E402
 
 TASK = ("Create a file `mathutil.py` containing a function `add(a, b)` that returns a + b, and a pytest "
-        "file `test_mathutil.py` with one test for it. Do not create any other files. Reply with one sentence.")
+        "file `test_mathutil.py` with one test for it. Do not create any other files. Then run `git status --short` "
+        "and include its exact output in your one-sentence reply.")
 
 
 async def verify(name: str, worker) -> bool:
@@ -29,11 +30,19 @@ async def verify(name: str, worker) -> bool:
     print(f"[{name}] availability: {ok} ({info})")
     if not ok:
         return False
-    work = Path(tempfile.mkdtemp(prefix=f"orch-verify-{name}-"))
-    subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+    # Run inside a git *worktree* created by Windows git, exactly like the orchestrator does.
+    root = Path(tempfile.mkdtemp(prefix=f"orch-verify-{name}-")).resolve()
+    repo, work = root / "repo", root / "wt"
+    repo.mkdir()
+    g = ["git", "-c", "user.name=v", "-c", "user.email=v@localhost", "-c", "core.autocrlf=false"]
+    subprocess.run(g + ["init", "-q", "-b", "main"], cwd=repo, check=True)
+    (repo / "README.md").write_text("verify\n")
+    subprocess.run(g + ["add", "-A"], cwd=repo, check=True)
+    subprocess.run(g + ["commit", "-q", "-m", "init"], cwd=repo, check=True)
+    subprocess.run(g + ["worktree", "add", "-q", "-b", "task", str(work)], cwd=repo, check=True)
     res = await worker.run(WorkerRequest(task_id="verify", attempt=1, role=WorkerRole.IMPLEMENT, prompt=TASK,
                                          workdir=str(work), timeout_s=600, log_path=str(work.parent / f"{work.name}-impl.log")))
-    files = sorted(p.name for p in work.iterdir() if p.is_file())
+    files = sorted(p.name for p in work.iterdir() if p.is_file() and p.name != ".git")
     print(f"[{name}] implement ok={res.ok} {res.duration_s:.0f}s tokens={res.usage.total} files={files} "
           f"msg={res.final_message[:120]!r} err={res.error and res.error[:200]!r}")
     if not res.ok:
@@ -41,6 +50,8 @@ async def verify(name: str, worker) -> bool:
     test = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=work,
                           capture_output=True, text=True)
     print(f"[{name}] pytest exit={test.returncode}: {test.stdout.strip().splitlines()[-1] if test.stdout.strip() else test.stderr[-200:]}")
+    status = subprocess.run(["git", "status", "--short"], cwd=work, capture_output=True, text=True).stdout.split()
+    print(f"[{name}] windows git sees: {status}")
     before = {p.name: p.read_bytes() for p in work.iterdir() if p.is_file()}
     rev = await worker.run(WorkerRequest(
         task_id="verify", attempt=1, role=WorkerRole.REVIEW, read_only=True, output_schema=REVIEW_SCHEMA,
@@ -58,7 +69,7 @@ async def verify(name: str, worker) -> bool:
 
 
 async def main(names: list[str]) -> int:
-    workers = build_workers(OrchestratorConfig())
+    workers = build_workers(load_config(None))  # includes local.toml machine profile
     results = {}
     for n in names or list(workers):
         results[n] = await verify(n, workers[n])

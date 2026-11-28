@@ -1,0 +1,128 @@
+"""Run a Linux CLI inside WSL from the Windows orchestrator.
+
+Responsibilities:
+* distribution / Linux user selection (`wsl.exe -d <distro> -u <user>`)
+* Windows -> Linux path translation (drvfs mounts, e.g. C:\\x -> /mnt/c/x)
+* git worktree compatibility (Windows worktrees store a `C:/...` gitdir that Linux
+  git cannot follow, so GIT_DIR/GIT_WORK_TREE are passed explicitly)
+* environment isolation (`env -i` with an explicit allowlist; the Windows PATH and
+  WSLENV-forwarded variables never reach the Linux process)
+* subprocess management (Linux-side `timeout` owns a process group; cancel/timeout
+  kills that group through a pid file, not just the Windows-side wsl.exe)
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path, PureWindowsPath
+
+from ..config import WslConfig
+
+_DRIVE = re.compile(r"^([A-Za-z]):[\\/]?(.*)$")
+# Wrapper runs as `sh -c SCRIPT pidfile cmd...`: positional args only, so nothing is shell-interpolated.
+_WRAPPER = 'echo $$ > "$0" && exec "$@"'
+_KILLER = 'p=$(cat "$0" 2>/dev/null) || exit 0; kill -TERM "$p" 2>/dev/null; sleep 3; kill -KILL -- "-$p" 2>/dev/null; exit 0'
+
+
+class WslPathError(ValueError):
+    pass
+
+
+def to_linux_path(path: str | Path, mount_root: str = "/mnt/") -> str:
+    """Translate an absolute Windows drive path to its WSL drvfs path."""
+    s = str(path)
+    if s.startswith("/"):
+        return s  # already Linux
+    if s.startswith("\\\\"):
+        raise WslPathError(f"UNC paths are not supported for WSL workers: {s}")
+    m = _DRIVE.match(s)
+    if not m:
+        raise WslPathError(f"not an absolute Windows drive path: {s}")
+    drive, rest = m.group(1).lower(), m.group(2)
+    parts = [p for p in PureWindowsPath(rest).parts if p not in ("\\", "/")] if rest else []
+    root = mount_root.rstrip("/") + "/" + drive
+    return "/".join([root, *parts])
+
+
+def git_env_for_worktree(workdir: str | Path, mount_root: str = "/mnt/") -> dict[str, str]:
+    """Env that lets Linux git operate on a worktree created by Windows git."""
+    wd = Path(workdir)
+    env = {
+        # drvfs reports every file as 0777; without this every file looks modified.
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "core.filemode", "GIT_CONFIG_VALUE_0": "false",
+        "GIT_CONFIG_KEY_1": "safe.directory", "GIT_CONFIG_VALUE_1": "*",
+    }
+    dotgit = wd / ".git"
+    if dotgit.is_file():
+        text = dotgit.read_text(encoding="utf-8", errors="replace").strip()
+        if text.startswith("gitdir:"):
+            gitdir = text[len("gitdir:"):].strip()
+            if not Path(gitdir).is_absolute():
+                gitdir = str((wd / gitdir).resolve())
+            env["GIT_DIR"] = to_linux_path(gitdir, mount_root)
+            env["GIT_WORK_TREE"] = to_linux_path(wd, mount_root)
+    return env
+
+
+class WslRuntime:
+    def __init__(self, cfg: WslConfig):
+        self.cfg = cfg
+
+    def linux(self, path: str | Path) -> str:
+        return to_linux_path(path, self.cfg.mount_root)
+
+    def base(self) -> list[str]:
+        argv = [self.cfg.wsl_exe]
+        if self.cfg.distro:
+            argv += ["-d", self.cfg.distro]
+        if self.cfg.user:
+            argv += ["-u", self.cfg.user]
+        return argv
+
+    def linux_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        home = self.cfg.home or (f"/home/{self.cfg.user}" if self.cfg.user and self.cfg.user != "root" else "/root")
+        env = {
+            "HOME": home,
+            "USER": self.cfg.user or "",
+            "LOGNAME": self.cfg.user or "",
+            "PATH": ":".join(self.cfg.linux_path),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "TERM": "dumb",
+            "NO_COLOR": "1",
+        }
+        if self.cfg.codex_home:
+            env["CODEX_HOME"] = self.cfg.codex_home
+        for k, v in (extra or {}).items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                raise ValueError(f"invalid env var name {k!r}")
+            env[k] = v
+        return env
+
+    def command(self, cmd: list[str], *, cwd_linux: str | None, timeout_s: float | None,
+                pidfile_linux: str | None, env_extra: dict[str, str] | None = None) -> list[str]:
+        """argv for wsl.exe that runs `cmd` in Linux with an isolated env and a Linux-side timeout."""
+        argv = self.base()
+        if cwd_linux:
+            argv += ["--cd", cwd_linux]
+        argv += ["-e"]
+        inner = ["env", "-i", *[f"{k}={v}" for k, v in self.linux_env(env_extra).items()], *cmd]
+        if timeout_s:
+            inner = ["timeout", "-k", "15", f"{int(timeout_s)}s", *inner]
+        if pidfile_linux:
+            argv += ["sh", "-c", _WRAPPER, pidfile_linux, *inner]
+        else:
+            argv += inner
+        return argv
+
+    def kill_command(self, pidfile_linux: str) -> list[str]:
+        return [*self.base(), "-e", "sh", "-c", _KILLER, pidfile_linux]
+
+    def describe(self) -> str:
+        return f"wsl distro={self.cfg.distro or '(default)'} user={self.cfg.user or '(default)'} exe={self.cfg.executable}"
+
+
+def quote_for_log(argv: list[str]) -> str:
+    return " ".join(shlex.quote(a) for a in argv)

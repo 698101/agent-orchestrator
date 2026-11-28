@@ -252,12 +252,16 @@ async def run_demo(live: bool = False, workdir: str | None = None, echo=print) -
     repo = prepare_sample_repo(Path(workdir) if workdir else None)
     cfg = demo_config(live)
     scenario = load_scenario(EXAMPLES / "scenario_pricestats.json")
-    workers = build_workers(cfg) if live else {"codex": scripted_worker("codex"), "claude": scripted_worker("claude")}
+    workers = {"codex": scripted_worker("codex"), "claude": scripted_worker("claude")}
     cpath = repo / ".orch" / "config.toml"
     cpath.parent.mkdir(parents=True, exist_ok=True)
     cpath.write_text(demo_config_toml(live), encoding="utf-8")
     from .config import load_config
-    assert load_config(cpath).model_dump() == cfg.model_dump(), "demo TOML and demo_config() diverged"
+    file_cfg = load_config(cpath, profile=None)
+    assert file_cfg.model_dump() == cfg.model_dump(), "demo TOML and demo_config() diverged"
+    if live:
+        cfg = load_config(cpath)  # adds the machine profile (local.toml), e.g. Codex via WSL
+        workers = build_workers(cfg)
     orch = Orchestrator(repo, cfg, workers, scenario=scenario, echo=echo, config_path=cpath)
     echo(f"demo repo: {repo}")
     pid = await orch.start(scenario.objective)

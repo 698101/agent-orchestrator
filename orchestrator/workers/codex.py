@@ -1,20 +1,28 @@
-"""OpenAI Codex CLI worker adapter (headless `codex exec`, ChatGPT-subscription auth)."""
+"""OpenAI Codex CLI worker adapter (headless `codex exec`, ChatGPT-subscription auth).
+
+Two runtimes:
+* native: the Windows codex executable.
+* wsl:    a Linux codex inside WSL (see workers/wsl.py), reusing that install's
+          existing ChatGPT login. Workspace paths are translated to /mnt/<drive>/...
+"""
 
 from __future__ import annotations
 
 import json
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
 from ..config import CodexWorkerConfig, SecurityConfig
 from ..models import TokenUsage, WorkerRequest, WorkerResult, WorkerRole
 from ..security import build_worker_env, sanitize_output
 from .base import AUTH_RE, RATE_LIMIT_RE, Worker, WorkerUnavailable, run_process
+from .wsl import WslPathError, WslRuntime, git_env_for_worktree
 
 
 def resolve_codex(executable: str) -> list[str]:
-    """Return argv prefix for codex. On Windows the npm shim is a .cmd file; run the
+    """Return argv prefix for native codex. On Windows the npm shim is a .cmd file; run the
     underlying node script directly to avoid cmd.exe argument re-parsing."""
     exe = shutil.which(executable)
     if not exe:
@@ -28,6 +36,35 @@ def resolve_codex(executable: str) -> list[str]:
     return [exe]
 
 
+def codex_exec_args(sandbox: str, workdir: str, last_msg: str, schema_path: str | None, model: str | None) -> list[str]:
+    args = [
+        "exec",
+        "--json",
+        "--color", "never",
+        "--sandbox", sandbox,  # workspace-write: writes limited to cwd (+tmp), no network
+        "--ephemeral",
+        "--ignore-user-config",  # no user plugins/MCP; auth still read from CODEX_HOME
+        "--skip-git-repo-check",
+        "-C", workdir,
+        "-o", last_msg,
+    ]
+    if schema_path:
+        args += ["--output-schema", schema_path]
+    if model:
+        args += ["-m", model]
+    args.append("-")  # prompt from stdin
+    return args
+
+
+def parse_login_status(text: str) -> tuple[bool, str]:
+    low = text.lower()
+    if "not logged" in low or "logged in" not in low:
+        return False, f"codex not logged in: {text[:200]}"
+    if "api key" in low:
+        return False, "codex is using an API key; ChatGPT subscription login required"
+    return True, text.strip().splitlines()[-1] if text.strip() else "ok"
+
+
 class CodexWorker(Worker):
     name = "codex"
     capabilities = ("implement", "review", "debugging", "testing", "infrastructure")
@@ -35,50 +72,83 @@ class CodexWorker(Worker):
     def __init__(self, cfg: CodexWorkerConfig, sec: SecurityConfig):
         self.cfg = cfg
         self.sec = sec
+        self.wsl = WslRuntime(cfg.wsl) if cfg.runtime == "wsl" else None
+        if self.wsl is not None:
+            self.test_hint = cfg.wsl_test_command_hint
 
+    @staticmethod
+    def _sandbox(req: WorkerRequest) -> str:
+        return "read-only" if (req.read_only or req.role == WorkerRole.REVIEW) else "workspace-write"
+
+    # kept for the native runtime (and its tests)
     def build_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None) -> list[str]:
-        sandbox = "read-only" if (req.read_only or req.role == WorkerRole.REVIEW) else "workspace-write"
-        argv = resolve_codex(self.cfg.executable) + [
-            "exec",
-            "--json",
-            "--color", "never",
-            "--sandbox", sandbox,  # workspace-write: writes limited to cwd (+tmp), no network
-            "--ephemeral",
-            "--ignore-user-config",  # no user plugins/MCP; auth still read from CODEX_HOME
-            "--skip-git-repo-check",
-            "-C", req.workdir,
-            "-o", last_msg,
-        ]
-        if schema_path:
-            argv += ["--output-schema", schema_path]
-        if self.cfg.model:
-            argv += ["-m", self.cfg.model]
-        argv.append("-")  # prompt from stdin
-        return argv
+        return resolve_codex(self.cfg.executable) + codex_exec_args(
+            self._sandbox(req), req.workdir, last_msg, schema_path, self.cfg.model)
+
+    def build_wsl_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None, pidfile: str) -> list[str]:
+        assert self.wsl is not None
+        lx = self.wsl.linux
+        wd = lx(req.workdir)
+        args = codex_exec_args(self._sandbox(req), wd, lx(last_msg), lx(schema_path) if schema_path else None,
+                               self.cfg.model)
+        return self.wsl.command([self.cfg.wsl.executable, *args], cwd_linux=wd, timeout_s=req.timeout_s,
+                                pidfile_linux=lx(pidfile),
+                                env_extra=git_env_for_worktree(req.workdir, self.cfg.wsl.mount_root))
 
     async def check_available(self) -> tuple[bool, str]:
-        try:
-            prefix = resolve_codex(self.cfg.executable)
-        except WorkerUnavailable as exc:
-            return False, str(exc)
-        res = await run_process(prefix + ["login", "status"], cwd=".", env=build_worker_env(self.sec), timeout_s=60)
+        env = build_worker_env(self.sec)
+        if self.wsl is None:
+            try:
+                prefix = resolve_codex(self.cfg.executable)
+            except WorkerUnavailable as exc:
+                return False, str(exc)
+            res = await run_process(prefix + ["login", "status"], cwd=".", env=env, timeout_s=60)
+            return parse_login_status(res.stdout + res.stderr) if res.returncode == 0 else (False, res.stderr[:200])
+        if not shutil.which(self.cfg.wsl.wsl_exe):
+            return False, f"{self.cfg.wsl.wsl_exe} not found"
+        if self.cfg.wsl.distro:
+            lst = await run_process([self.cfg.wsl.wsl_exe, "-l", "-q"], cwd=".", env=env, timeout_s=60)
+            names = [n.strip().strip("\x00") for n in lst.stdout.replace("\x00", "").splitlines() if n.strip()]
+            if self.cfg.wsl.distro not in names:
+                return False, f"WSL distro {self.cfg.wsl.distro!r} not installed (have {names})"
+        exe = self.cfg.wsl.executable
+        probe = self.wsl.command(["sh", "-c", 'command -v timeout >/dev/null || { echo "no timeout(1)"; exit 3; }; '
+                                  '"$0" --version && "$0" login status', exe],
+                                 cwd_linux=None, timeout_s=60, pidfile_linux=None)
+        res = await run_process(probe, cwd=".", env=env, timeout_s=90)
         text = (res.stdout + res.stderr).strip()
-        if res.returncode != 0 or "logged in" not in text.lower() or "not logged" in text.lower():
-            return False, f"codex not logged in: {text[:200]}"
-        if "api key" in text.lower():
-            return False, "codex is using an API key; ChatGPT subscription login required"
-        return True, text.splitlines()[-1] if text else "ok"
+        if res.returncode != 0:
+            return False, f"{self.wsl.describe()}: {text[:300]}"
+        ok, info = parse_login_status(text)
+        version = text.splitlines()[0] if text else ""
+        return ok, f"{info}; {version}; {self.wsl.describe()}"
 
     async def run(self, req: WorkerRequest) -> WorkerResult:
-        tmp = Path(tempfile.mkdtemp(prefix="orch-codex-"))
+        tmp = Path(tempfile.mkdtemp(prefix="orch-codex-")).resolve()  # long path names for drvfs
         last_msg = str(tmp / "last_message.txt")
         schema_path = None
         if req.output_schema:
             schema_path = str(tmp / "schema.json")
             Path(schema_path).write_text(json.dumps(req.output_schema), encoding="utf-8")
-        argv = self.build_argv(req, last_msg, schema_path)
+        on_kill = None
+        timeout = req.timeout_s
+        try:
+            if self.wsl is None:
+                argv = self.build_argv(req, last_msg, schema_path)
+            else:
+                pidfile = str(tmp / f"run-{uuid.uuid4().hex[:8]}.pid")
+                argv = self.build_wsl_argv(req, last_msg, schema_path, pidfile)
+                kill_argv = self.wsl.kill_command(self.wsl.linux(pidfile))
+                timeout = req.timeout_s + 30  # Linux-side timeout fires first; this is the backstop
+
+                async def on_kill() -> None:
+                    await run_process(kill_argv, cwd=".", env=build_worker_env(self.sec), timeout_s=30)
+        except WslPathError as exc:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return WorkerResult(worker=self.name, ok=False, error=str(exc))
+        extra = {"on_kill": on_kill} if on_kill else {}
         proc = await run_process(argv, cwd=req.workdir, env=build_worker_env(self.sec), stdin_text=req.prompt,
-                                 timeout_s=req.timeout_s, log_path=req.log_path)
+                                 timeout_s=timeout, log_path=req.log_path, **extra)
         usage = TokenUsage()
         errors: list[str] = []
         for line in proc.stdout.splitlines():
@@ -111,7 +181,9 @@ class CodexWorker(Worker):
             except json.JSONDecodeError:
                 structured = None
         combined = proc.stdout + proc.stderr
-        failed = proc.returncode != 0 or proc.timed_out or bool(errors and not message)
+        # Linux `timeout` exits 124 (or 137 after -k) when it fires.
+        timed_out = proc.timed_out or (self.wsl is not None and proc.returncode in (124, 137))
+        failed = proc.returncode != 0 or timed_out or bool(errors and not message)
         shutil.rmtree(tmp, ignore_errors=True)
         return WorkerResult(
             worker=self.name,
@@ -123,5 +195,5 @@ class CodexWorker(Worker):
             usage=usage,
             error=sanitize_output("; ".join(errors) or proc.stderr[-1500:], 2000) if failed else None,
             rate_limited=bool(failed and (RATE_LIMIT_RE.search(combined) or AUTH_RE.search(combined))),
-            timed_out=proc.timed_out,
+            timed_out=timed_out,
         )

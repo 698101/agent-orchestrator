@@ -10,6 +10,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from ..models import WorkerRequest, WorkerResult
 
@@ -51,6 +52,7 @@ async def run_process(
     stdin_text: str | None = None,
     timeout_s: float = 900,
     log_path: str | None = None,
+    on_kill: Callable[[], Awaitable[None]] | None = None,
 ) -> ProcResult:
     """Run a child process without a shell; capture output; kill the whole tree on timeout/cancel."""
     start = time.monotonic()
@@ -73,9 +75,13 @@ async def run_process(
         )
     except asyncio.TimeoutError:
         timed_out = True
+        if on_kill:  # e.g. kill the Linux process group behind wsl.exe
+            await on_kill()
         _kill_tree(proc.pid)
         out_b, err_b = await proc.communicate()
     except asyncio.CancelledError:
+        if on_kill:
+            await asyncio.shield(on_kill())
         _kill_tree(proc.pid)
         raise
     res = ProcResult(
@@ -101,6 +107,7 @@ class Worker(ABC):
 
     name: str
     capabilities: tuple[str, ...] = ("implement", "review")
+    test_hint: str | None = None  # how this worker can run tests in its own environment
 
     @abstractmethod
     async def run(self, req: WorkerRequest) -> WorkerResult: ...

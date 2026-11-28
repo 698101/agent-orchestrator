@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from .budget import BudgetExceeded, BudgetManager, IterationLimitReached
-from .config import OrchestratorConfig
+from .config import LOCAL_PROFILE, OrchestratorConfig
 from .models import (
     AttemptPhase,
     AttemptSummary,
@@ -88,6 +88,8 @@ class Orchestrator:
         self.wt = WorktreeManager(self.repo, self.state_dir / "worktrees", config.integration_branch, config.base_branch)
         self._setup_git_excludes()
         protected = [PACKAGE_DIR] + ([Path(config_path)] if config_path else [])
+        if LOCAL_PROFILE.exists():
+            protected.append(LOCAL_PROFILE)  # machine profile (worker runtimes) is a control too
         self.integrity = IntegrityMonitor(protected)
         self._available: list[str] | None = None
         self._halt = False
@@ -359,7 +361,8 @@ class Orchestrator:
                                        reviewer=reviewer, branch=branch, worktree=str(path))
             self.log(pid, "implement", f"{tid} attempt {n} -> {implementer}")
             req = WorkerRequest(task_id=tid, attempt=n, role=WorkerRole.IMPLEMENT,
-                                prompt=implement_prompt(spec, n, feedback, self.cfg.workers.test_command_hint),
+                                prompt=implement_prompt(spec, n, feedback, self.workers[implementer].test_hint
+                                                        or self.cfg.workers.test_command_hint),
                                 workdir=str(path), timeout_s=self.cfg.workers.timeout_s,
                                 log_path=str(log_base) + f"-implement-{implementer}.log")
             res = await self.workers[implementer].run(req)

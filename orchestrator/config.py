@@ -80,10 +80,28 @@ class ClaudeWorkerConfig(_Cfg):
     )
 
 
+class WslConfig(_Cfg):
+    """How to reach a CLI installed inside WSL."""
+
+    wsl_exe: str = "wsl.exe"
+    distro: str | None = None  # None = WSL default distribution
+    user: str | None = None  # None = distro default user
+    executable: str = "codex"  # absolute Linux path recommended
+    home: str | None = None  # default /home/<user>
+    codex_home: str | None = None  # default $HOME/.codex (existing subscription login is reused)
+    mount_root: str = "/mnt/"  # drvfs automount root (wsl.conf [automount] root)
+    linux_path: list[str] = Field(default_factory=lambda: ["/usr/local/bin", "/usr/bin", "/bin"])
+
+
 class CodexWorkerConfig(_Cfg):
     enabled: bool = True
-    executable: str = "codex"
+    runtime: Literal["native", "wsl"] = "native"
+    executable: str = "codex"  # native runtime only
     model: str | None = None
+    wsl: WslConfig = Field(default_factory=WslConfig)
+    # Shown to Codex instead of workers.test_command_hint when running in WSL (Windows `py` is not on its PATH).
+    wsl_test_command_hint: str = ("python3 -m pytest -q (if pytest is unavailable, skip running tests; "
+                                  "the orchestrator runs the full suite itself)")
 
 
 class FakeWorkerConfig(_Cfg):
@@ -144,9 +162,27 @@ class OrchestratorConfig(_Cfg):
     security: SecurityConfig = Field(default_factory=SecurityConfig)
 
 
-def load_config(path: str | Path | None) -> OrchestratorConfig:
-    if path is None or not Path(path).exists():
-        return OrchestratorConfig()
+# Machine profile: worker runtime details for this computer (e.g. Codex lives in WSL).
+# Layered beneath every project config; gitignored; integrity-monitored like the config.
+LOCAL_PROFILE = Path(__file__).resolve().parent.parent / "local.toml"
+
+
+def _deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def _read(path: Path) -> dict:
     with open(path, "rb") as fh:
-        data = tomllib.load(fh)
+        return tomllib.load(fh)
+
+
+def load_config(path: str | Path | None, profile: str | Path | None = LOCAL_PROFILE) -> OrchestratorConfig:
+    data: dict = {}
+    if profile is not None and Path(profile).exists():
+        data = _read(Path(profile))
+    if path is not None and Path(path).exists():
+        data = _deep_merge(data, _read(Path(path)))
     return OrchestratorConfig.model_validate(data)

@@ -1,0 +1,11 @@
+# Copy to local.toml (gitignored) to describe how workers run on this machine.
+[workers.codex]
+runtime = "wsl"            # "native" | "wsl"
+
+[workers.codex.wsl]
+distro = "Ubuntu"          # `wsl -l -v`; omit for the default distribution
+user = "boss1000"          # Linux user that owns the Codex ChatGPT login
+executable = "/home/boss1000/.local/bin/codex"
+# codex_home = "/home/boss1000/.codex"
+# mount_root = "/mnt/"
+# linux_path = ["/usr/local/bin", "/usr/bin", "/bin"]
