@@ -102,6 +102,10 @@ class Orchestrator:
         self.store = StateStore(self.state_dir / "state.db")
         self.wt = WorktreeManager(self.repo, self.state_dir / "worktrees", config.integration_branch, config.base_branch)
         self._setup_git_excludes()
+        # Repository-wide execution lease lives in git's common dir: shared by every checkout and every
+        # orchestrator config/state_dir that drives this repository.
+        common = Path(git(self.repo, "rev-parse", "--git-common-dir"))
+        self.lease_dir = (common if common.is_absolute() else self.repo / common).resolve()
         protected = [PACKAGE_DIR] + ([Path(config_path)] if config_path else [])
         if LOCAL_PROFILE.exists():
             protected.append(LOCAL_PROFILE)  # machine profile (worker runtimes) is a control too
@@ -225,7 +229,7 @@ class Orchestrator:
 
     def _acquire_lease(self, pid: str) -> RepoLease | None:
         """One orchestrator process per repository (prevents two resumes driving the same attempt)."""
-        lease = RepoLease(self.state_dir)
+        lease = RepoLease(self.lease_dir)
         try:
             lease.acquire()
             return lease
@@ -310,6 +314,9 @@ class Orchestrator:
             raise SupervisorError("plan has duplicate task ids")
         for i in ids:
             self._check_task_id(i)
+        folded = [i.casefold() for i in ids]
+        if len(set(folded)) != len(folded):  # Windows/macOS filesystems are case-insensitive
+            raise SupervisorError(f"task ids must be unique ignoring case: {ids}")
         for t in plan.tasks:
             if t.assignee not in available:
                 raise SupervisorError(f"task {t.id} assigned to unavailable worker {t.assignee}")
@@ -386,7 +393,7 @@ class Orchestrator:
             if decision.new_tasks:
                 rnd = self.store.get_project(pid)["round"] + 1
                 available = await self.available_workers()
-                existing_ids = {r["id"] for r in self.store.tasks(pid)}
+                existing_ids = {r["id"].casefold() for r in self.store.tasks(pid)}
                 batch: list[TaskSpec] = []
                 for t in decision.new_tasks:  # validate the WHOLE batch before writing anything
                     self._check_task_id(t.id)
@@ -396,7 +403,7 @@ class Orchestrator:
                         except PermissionError as exc:
                             raise SupervisorError(f"unsafe hidden file path: {exc}") from None
                     self._check_criteria(t.id, t.acceptance)
-                    if t.id in existing_ids or t.id in {b.id for b in batch}:
+                    if t.id.casefold() in existing_ids or t.id.casefold() in {b.id.casefold() for b in batch}:
                         raise SupervisorError(f"supervisor re-used task id {t.id}")
                     batch.append(self._default_assign(t, available))
                 self.store.add_round_tasks(pid, rnd, batch)  # round + all tasks in one transaction
@@ -498,17 +505,19 @@ class Orchestrator:
                                 proc_dir=str(self.proc_dir))
             try:
                 res = await self.workers[implementer].run(req)
-                self._record_worker(budget, "implement", res)
             finally:
                 budget.release_worker_run()
             if res.rate_limited:
+                self._record_worker(budget, "implement", res)
                 raise WorkerUnavailable(f"{implementer}: {res.error}")
             ev = TaskEvidence(task=spec, attempt=n, implementer=implementer, reviewer=reviewer,
                               implementer_ok=res.ok, implementer_message=res.final_message or (res.error or ""),
                               available_workers=available)
-            # Checkpoint the finished worker run BEFORE checks/commit: a crash from here on must not
-            # discard its (uncommitted) work or run the worker again.
-            self.store.update_attempt(pid, tid, n, phase=AttemptPhase.WORKED, evidence=ev)
+            # Usage AND the WORKED checkpoint commit together: a crash can never leave a charged, finished run
+            # marked STARTED (which would discard its work and run the worker again).
+            with self.store.transaction():
+                self._record_worker(budget, "implement", res)
+                self.store.update_attempt(pid, tid, n, phase=AttemptPhase.WORKED, evidence=ev)
             self.log(pid, "worked", f"{tid} attempt {n}: ok={res.ok} {res.duration_s:.0f}s tokens={res.usage.total}"
                      + (f" denials={len(res.permission_denials)}" if res.permission_denials else ""))
         if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.WORKED):
@@ -820,7 +829,7 @@ class Orchestrator:
             raise SupervisorError(f"project {pid} has no recorded assessed commit")
         if self.control_drift:
             raise SecurityHalt(f"orchestrator controls changed since last trusted: {self.control_drift}")
-        lease = RepoLease(self.state_dir)
+        lease = RepoLease(self.lease_dir)
         lease.acquire()  # raises LeaseHeld if another orchestrator process is active
         try:
             self._gate(pid).require("promote_to_base", f"{pid}/promote/{sha}",

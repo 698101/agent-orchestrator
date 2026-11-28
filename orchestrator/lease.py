@@ -23,7 +23,7 @@ class LeaseHeld(RuntimeError):
 
 class RepoLease:
     def __init__(self, state_dir: Path):
-        self.path = Path(state_dir) / "run.lock"
+        self.path = Path(state_dir) / "orchestrator-run.lock"
         self._fh = None
 
     @property

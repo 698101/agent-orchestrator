@@ -206,7 +206,7 @@ def test_promote_requires_completed_project_and_binds_sha(repo, cfg, scenario):
     run(o.promote(pid))
     assert (repo / "pricestats" / "report.py").exists()
     assert not (repo / "LATER.txt").exists()  # only the assessed commit was promoted
-    held = RepoLease(o.state_dir)
+    held = RepoLease(o.lease_dir)  # lease lives in the git common dir (audit V9)
     held.acquire()
     try:
         with pytest.raises(LeaseHeld):

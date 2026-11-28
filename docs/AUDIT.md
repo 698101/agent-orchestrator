@@ -86,18 +86,19 @@ None of the round-3 fixes was reported as broken, but one of them introduced a n
 ## Fifth audit of `ce1adad`
 
 Same auditor, prompt and method (121 s, worktree unchanged). Raw report: [`audit-codex-ce1adad.json`](audit-codex-ce1adad.json).
-**Verdict: not approved.** 1 critical, 4 high and 4 medium findings. Status: **recorded, not yet fixed.** None of the
-round-4 fixes was reported as broken. Two of the highs are the known sandbox items. The others are narrower escapes and
+**Verdict: not approved.** 1 critical, 4 high and 4 medium findings. V3, V6, V7 and V9 are fixed (tests in
+`tests/test_audit5_fixes.py`). V1, V2, V4 and V5 are left for the sandbox milestone, and V8 is deferred until the
+live supervisor is funded. None of the round-4 fixes was reported as broken. Two of the highs are the known sandbox items. The others are narrower escapes and
 race windows in the same areas.
 
 | # | Sev | Finding | Notes |
 |---|-----|---------|-------|
 | V1 | critical | Validation runs submission (and supervisor-supplied hidden test) code on the host. | Same as F1/T1/R2/#1. Sandbox milestone. |
 | V2 | high | The in-process JUnit verdict can be forged (`sys.argv` → write passing XML → `os._exit(0)`). | Same as F2. Sandbox milestone (verdict produced outside the submission's interpreter). |
-| V3 | high | **New:** task ids that differ only by case (`TaskA` / `taska`) map to the same worktree on Windows, and `ensure_task` reuses an existing directory without checking its branch. | Reject case-insensitively equal ids; verify the worktree's branch before reuse. |
+| V3 | high | **New:** task ids that differ only by case (`TaskA` / `taska`) map to the same worktree on Windows, and `ensure_task` reuses an existing directory without checking its branch. | **Fixed.** Ids must be unique ignoring case (initial plans, corrective batches and against existing tasks). An existing worktree is reused only if it's checked out on the expected task branch. Tests: `test_task_ids_differing_only_by_case_are_rejected`, `test_existing_worktree_on_wrong_branch_is_not_reused`. |
 | V4 | high | POSIX/WSL descendants that call `setsid()` (or start a new session) escape process-group cleanup, including the WSL killer. | Needs a per-run cgroup/container on Linux. Relevant here for Codex in WSL. |
 | V5 | high | The Windows child is assigned to its job *after* it starts, so a descendant spawned in that window escapes. | Create the process suspended, assign it, then resume. |
-| V6 | medium | The timeout path's second `communicate()` is unbounded and may hang if a descendant holds the pipes, so cleanup is never reached. | Terminate the job/group before draining, with a bounded drain. |
-| V7 | medium | Worker usage is recorded before the WORKED checkpoint, so a crash in between re-runs a completed (charged) worker. | Persist the result and phase atomically. |
+| V6 | medium | The timeout path's second `communicate()` is unbounded and may hang if a descendant holds the pipes, so cleanup is never reached. | **Fixed.** On timeout the per-run job (Windows) or the *original* process group (POSIX, no `getpgid` lookup) is killed before draining, and the drain is bounded (`DRAIN_TIMEOUT_S`). A drain that doesn't finish counts as unconfirmed cleanup (record kept, `CLEANUP FAILED`). Test: `test_timeout_with_pipe_holding_descendant_does_not_hang`. |
+| V7 | medium | Worker usage is recorded before the WORKED checkpoint, so a crash in between re-runs a completed (charged) worker. | **Fixed.** Usage and the WORKED checkpoint are written in one SQLite transaction (`StateStore.transaction`). Test: `test_usage_and_worked_checkpoint_commit_together`. |
 | V8 | medium | An interrupted live supervisor request is released from the budget without being recorded, so repeated resumes could overspend. | Persist reservations before sending; treat unresolved requests as spent. |
-| V9 | medium | The lease lives in the configurable `state_dir`, so two configs with different state dirs don't exclude each other. | Anchor the lease in the git common dir. |
+| V9 | medium | The lease lives in the configurable `state_dir`, so two configs with different state dirs don't exclude each other. | **Fixed.** The lease is `<git common dir>/orchestrator-run.lock`, shared by every checkout and state dir of the repository. Test: `test_lease_shared_across_state_dirs`. |

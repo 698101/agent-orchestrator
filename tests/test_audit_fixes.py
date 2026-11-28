@@ -142,7 +142,7 @@ def test_second_run_refused_while_lease_held(repo, cfg, scenario):
     pid = o.store.create_project("x")
     # Re-audit (a9612c7): the lease is now an OS-held lock, so a leftover lock *file* means nothing --
     # only a live holder blocks.
-    held = RepoLease(o.state_dir)
+    held = RepoLease(o.lease_dir)  # lease lives in the git common dir (audit V9)
     held.acquire()  # live owner
     run(o.resume(pid))
     assert o.store.get_project(pid)["status"] == "created"  # nothing ran

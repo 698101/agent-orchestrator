@@ -96,6 +96,11 @@ class WorktreeManager:
         branch = self.task_branch(project_id, task_id)
         path = self.task_path(project_id, task_id)
         if path.exists() and (path / ".git").exists():
+            # Reuse only a checkout that really is this task's branch (guards against id collisions and
+            # anything else that may have put a different checkout at this path).
+            actual = git(path, "rev-parse", "--abbrev-ref", "HEAD")
+            if actual != branch:
+                raise GitError(f"worktree {path} is on {actual!r}, expected {branch!r}; refusing to reuse it")
             return branch, path
         path.parent.mkdir(parents=True, exist_ok=True)
         if git(self.repo, "branch", "--list", branch):

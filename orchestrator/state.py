@@ -9,8 +9,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from .models import (
     AttemptPhase,
@@ -152,6 +153,17 @@ class StateStore:
 
     def save_plan(self, pid: str, plan: Plan) -> None:
         self._exec("UPDATE projects SET plan_json=?, updated=? WHERE id=?", (plan.model_dump_json(), utcnow(), pid))
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Group several writes into one atomic SQLite transaction."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
 
     def save_plan_with_tasks(self, pid: str, plan: Plan, round_no: int = 1) -> None:
         """Persist plan, initial task rows and round atomically (a crash cannot leave a plan without tasks)."""

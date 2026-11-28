@@ -40,8 +40,10 @@ def _kill_tree(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
     else:  # pragma: no cover - posix
+        # The child was started in its own session, so its pid IS the original process-group id; never look
+        # it up again (getpgid fails once the leader has exited while descendants live on).
         try:
-            os.killpg(os.getpgid(pid), 9)
+            os.killpg(pid, 9)
         except Exception:
             pass
 
@@ -125,6 +127,9 @@ class _Job:  # pragma: no cover - Windows only
                                                         self._ctypes.sizeof(info), None)
         return int(info.ActiveProcesses) if ok else -1
 
+    def terminate(self) -> None:
+        self._kernel32().TerminateJobObject(self.handle, 1)
+
     def terminate_and_close(self) -> int:
         """Kill everything still in the job; returns how many processes were still alive (-1 = unknown)."""
         left = self.active()
@@ -199,6 +204,7 @@ async def reap_orphans(proc_dir: Path, env: dict[str, str]) -> list[str]:
 
 
 CLEANUP_FAILED = "CLEANUP FAILED"
+DRAIN_TIMEOUT_S = 15.0
 
 
 async def run_process(
@@ -265,6 +271,7 @@ async def run_process(
         return ok, orphans
 
     timed_out = False
+    drain_stuck = False
     try:
         out_b, err_b = await asyncio.wait_for(
             proc.communicate(stdin_text.encode("utf-8") if stdin_text is not None else None), timeout=timeout_s
@@ -273,8 +280,16 @@ async def run_process(
         timed_out = True
         if on_kill:  # e.g. kill the Linux process group behind wsl.exe
             await on_kill()
+        # Kill the whole tree (job / original process group) BEFORE draining, then drain with a bound: a
+        # descendant holding the pipes open must not hang the orchestrator before cleanup runs.
+        if job is not None:
+            job.terminate()
         _kill_tree(proc.pid)
-        out_b, err_b = await proc.communicate()
+        try:
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=DRAIN_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            out_b, err_b = b"", b"[output pipes still held open after kill; cleanup unconfirmed]"
+            drain_stuck = True
     except asyncio.CancelledError:
         if on_kill:
             await asyncio.shield(on_kill())
@@ -284,6 +299,8 @@ async def run_process(
             proc_record.unlink(missing_ok=True)
         raise
     confirmed, orphans = await finish()
+    if drain_stuck:
+        confirmed = False  # something still holds the child's pipes: we cannot claim the tree is gone
     if not confirmed:
         raise WorkerUnavailable(f"{CLEANUP_FAILED}: could not confirm that all processes of {label or argv[0]} "
                                 f"terminated; process record kept for recovery ({proc_record})")
