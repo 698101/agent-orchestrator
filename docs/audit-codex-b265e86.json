@@ -1,0 +1,63 @@
+{
+  "commit": "b265e86",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "Found high-severity isolation, acceptance-verification, and process-cleanup defects, plus recovery and budget bugs. No files modified. Read-only probes confirmed surviving subprocesses, approval bypass after restoration, and concurrent call-limit bypass. Full tests were not run because Pydantic is unavailable.",
+  "issues": [
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py:120",
+      "description": "Validator.run_command and Validator._run_hidden execute worker-controlled Python on the host without filesystem or network isolation. A submitted conftest.py, test, or imported module can modify the real repository, SQLite approvals and budget ledger, or orchestrator controls; it can also read credential files and make network requests. Environment scrubbing and Windows process containment do not restrict these operations. This remains exploitable despite being documented.",
+      "suggestion": "Execute submissions in an OS sandbox with no host credentials, network, shared git metadata, or writable orchestrator state. Expose only disposable submission files and narrowly scoped result channels."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py:210",
+      "description": "Validator._run_hidden trusts JUnit XML produced by the same process that executes untrusted submission modules. An imported module can read the --junitxml argument, enumerate the injected tests, write passing testcase entries, and call os._exit(0). All expected names then appear passed, while verify_hidden's before/after hashes remain unchanged. The tests need never execute. Filesystem isolation alone would not fix this shared-process trust problem.",
+      "suggestion": "Keep acceptance execution and result generation outside the submission's process. Run submission functionality behind an isolated interface and let a trusted harness independently evaluate its responses."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/workers/base.py:155",
+      "description": "run_process removes its process record on normal parent exit without terminating or checking descendants. A child that redirects its standard streams can outlive a successful worker or validation run and continue modifying files during checks, review, or subsequent tasks. A read-only probe confirmed that run_process returned exit code 0 while its descendant remained alive. The Windows job is shared and closes only when the orchestrator exits, so it does not enforce per-run cleanup either.",
+      "suggestion": "Use per-run process containment and terminate or verify all descendants before returning or deleting the durable record. On POSIX, retain the original process-group identity rather than depending on a surviving group leader."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py:195",
+      "description": "Orchestrator.resume proceeds to prune scratch checkouts and run tasks even when reap_orphans reports 'KILL FAILED'. Keeping the record does not prevent an old WSL worker from racing with reset, validation, or a replacement worker. Additionally, CodexWorker.run's on_kill callback ignores the cleanup command's return code, and run_process deletes the record after cancellation or timeout despite failed cleanup.",
+      "suggestion": "Return structured cleanup outcomes and stop recovery whenever any previous process cannot be confirmed terminated. Propagate WSL cleanup failures and preserve both the process record and pid file until cleanup succeeds."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py:378",
+      "description": "Orchestrator._schedule persists corrective rounds non-atomically: it increments the round and inserts new_tasks individually. A crash between these writes leaves no corrective tasks or only a subset. Resume does not replay the saved project decision. For example, crashing after advancing the mock supervisor from round 1 to round 2 but before inserting its repair task causes the next assessment to refuse further repairs and fail the project.",
+      "suggestion": "Validate the entire corrective batch first, then atomically persist the round and all tasks with a durable marker showing that the project decision was applied."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py:638",
+      "description": "Orchestrator._post_run_checks restores protected files before requesting approval or durably recording the violation. With protected_path_change='ask', the first check restores an uncommitted change and raises ApprovalRequired. On resume, the change is gone, so the check returns no findings without consulting the pending or denied approval. A crash after restoration can similarly erase a default-deny violation. This bypass was confirmed with an in-memory probe.",
+      "suggestion": "Persist detected violations and their approval keys before restoring files. Resume from that persisted security result instead of reconstructing it solely from the already-restored worktree."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/budget.py:85",
+      "description": "BudgetManager.check_before reserves dollars and tokens but does not reserve supervisor call slots. Concurrent assessments can each observe the same completed-call count and pass max_supervisor_calls. A probe with max_supervisor_calls=1 successfully reserved two requests before either was recorded.",
+      "suggestion": "Include in-flight supervisor calls in the call-limit check and release the slot when recording completion or handling failure."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py:562",
+      "description": "Orchestrator._enforce_invariants returns every non-ACCEPT decision unchanged, and _run_task starts another attempt after every REVISE. Consequently, an untrusted supervisor can repeatedly return REVISE after TaskSpec.max_attempts is reached. Only the separate global worker-run budget eventually stops it; the advertised per-task attempt limit is not enforced by the engine.",
+      "suggestion": "Enforce max_attempts before starting a new attempt and convert an over-limit REVISE into a terminal failure or escalation independently of supervisor behavior."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/supervisor/mock.py:116",
+      "description": "MockSupervisor.assess_project copies the first failed project criterion's ID into its corrective task. When ordinary project checks pass but hidden acceptance fails, that ID is 'hidden-acceptance'. Orchestrator._schedule then rejects the generated task because this ID is reserved. Thus the normal hidden-only project failure path fails immediately instead of running its corrective attempt; the simulated Anthropic supervisor uses the same logic.",
+      "suggestion": "Generate a distinct, non-reserved criterion ID for corrective tasks and leave hidden-acceptance results exclusively under the validator's control."
+    }
+  ],
+  "valid": true
+}

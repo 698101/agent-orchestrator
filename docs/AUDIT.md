@@ -63,3 +63,22 @@ Tests are in `tests/test_audit3_fixes.py`.
 
 Also fixed while tracing: when a dependency failed, the scheduler raised a false "deadlock" error instead of
 finishing with the remaining tasks failed.
+
+## Fourth audit of `b265e86`
+
+Same auditor, prompt and method (211 s, worktree unchanged). Raw report: [`audit-codex-b265e86.json`](audit-codex-b265e86.json).
+**Verdict: not approved.** 4 high and 5 medium findings. Codex reports confirming three of them with read-only probes.
+Status: **recorded, not yet fixed.** None of the round-3 fixes was reported as broken, but one of them introduced a new
+defect (F9).
+
+| # | Sev | Finding | Notes |
+|---|-----|---------|-------|
+| F1 | high | Validation executes submission code on the host (previously T1/R2/#1, now rated high). | Needs an OS sandbox. |
+| F2 | high | The hidden-acceptance JUnit report is written by the same process that imports submission code, so an imported module can forge passing entries and `os._exit(0)`. | Same root cause as F1: in-process results can't be trusted. Needs an out-of-process trusted harness. |
+| F3 | high | `run_process` deletes its record when the direct child exits, even if descendants that detached their streams keep running. The shared Windows job only kills them when the orchestrator exits. | Codex reports confirming a surviving descendant. Needs a per-run job (or process group) terminated before returning. |
+| F4 | high | `resume` continues after `reap_orphans` reports KILL FAILED. The WSL `on_kill` result is ignored, and the record is deleted after a failed cancel or timeout cleanup. | Recovery has to stop when termination can't be confirmed. |
+| F5 | medium | Corrective-round tasks aren't inserted atomically (open since R10/T8). | |
+| F6 | medium | Protected files are restored before the approval is requested or the violation recorded, so with `ask` the violation disappears on resume. | Codex reports confirming it. |
+| F7 | medium | Supervisor-call slots aren't reserved (open since R11/T9). | Codex reports confirming it. |
+| F8 | medium | `max_attempts` isn't enforced by the engine, so a supervisor can REVISE forever (bounded only by `max_worker_runs`). | |
+| F9 | medium | **Regression from T4:** the mock supervisor's corrective task copies the failed criterion id, which can be the reserved `hidden-acceptance`, so the engine rejects the repair task. | Breaks the project-level corrective path when only the hidden tests fail. |
