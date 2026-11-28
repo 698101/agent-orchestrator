@@ -23,7 +23,7 @@ def capture(monkeypatch):
     calls = {}
 
     def install(module, result: ProcResult, side_effect=None):
-        async def fake_run(argv, *, cwd, env, stdin_text=None, timeout_s=0, log_path=None):
+        async def fake_run(argv, *, cwd, env, stdin_text=None, timeout_s=0, log_path=None, **_):
             calls.update(argv=argv, cwd=cwd, env=env, stdin=stdin_text)
             if side_effect:
                 side_effect(argv)

@@ -10,6 +10,7 @@ live (--live): the real Codex CLI and Claude Code CLI do the work on your
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -206,7 +207,10 @@ def prepare_sample_repo(workdir: Path | None = None) -> Path:
     root = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="orch-demo-"))
     repo = root / "pricestats"
     if repo.exists():
-        shutil.rmtree(repo)
+        def _force(func, path, _exc):  # git object files are read-only on Windows
+            os.chmod(path, 0o700)
+            func(path)
+        shutil.rmtree(repo, onexc=_force)
     shutil.copytree(EXAMPLES / "sample_project", repo,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"))
     for args in (["init", "-q", "-b", "main"], ["add", "-A"],
@@ -259,9 +263,11 @@ async def run_demo(live: bool = False, workdir: str | None = None, echo=print) -
     from .config import load_config
     file_cfg = load_config(cpath, profile=None)
     assert file_cfg.model_dump() == cfg.model_dump(), "demo TOML and demo_config() diverged"
+    cfg = load_config(cpath)  # adds the machine profile (local.toml): Codex via WSL, sandbox location
     if live:
-        cfg = load_config(cpath)  # adds the machine profile (local.toml), e.g. Codex via WSL
         workers = build_workers(cfg)
+    else:
+        cfg.workers.claude.enabled = cfg.workers.codex.enabled = False
     orch = Orchestrator(repo, cfg, workers, scenario=scenario, echo=echo, config_path=cpath)
     echo(f"demo repo: {repo}")
     pid = await orch.start(scenario.objective)

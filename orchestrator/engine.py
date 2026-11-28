@@ -7,6 +7,7 @@ project resumes from the last completed phase of each task attempt.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import subprocess
@@ -16,6 +17,9 @@ from pathlib import Path
 from typing import Callable
 
 from .lease import LeaseHeld, RepoLease
+from .registry import KILL_FAILED, ProcessRegistry
+from .sandbox.backend import BrokerLimits, Limits, SandboxUnavailable, build_executor, wsl_registry_kill
+from .workers import base as worker_base
 from .budget import BudgetExceeded, BudgetManager, IterationLimitReached
 from .config import LOCAL_PROFILE, OrchestratorConfig
 from .models import (
@@ -37,6 +41,7 @@ from .models import (
     TaskStatus,
     ValidationResult,
     WorkerRequest,
+    WorkerResult,
     WorkerRole,
 )
 from .prompts import REVIEW_SCHEMA, implement_prompt, review_prompt
@@ -49,7 +54,7 @@ from .security import (
     scan_for_live_trading,
 )
 from .state import StateStore
-from .supervisor import Supervisor, SupervisorError, build_supervisor
+from .supervisor import MockSupervisor, Supervisor, SupervisorError, build_supervisor
 from .validation import HIDDEN_CRITERION, Validator
 from .workers.base import Worker, WorkerUnavailable, reap_orphans
 from .worktree import GitError, WorktreeManager, git, safe_relpath
@@ -106,6 +111,13 @@ class Orchestrator:
         # orchestrator config/state_dir that drives this repository.
         common = Path(git(self.repo, "rev-parse", "--git-common-dir"))
         self.lease_dir = (common if common.is_absolute() else self.repo / common).resolve()
+        # Global per-user process registry (independent of state_dir); every child is recorded there.
+        self.registry = ProcessRegistry()
+        worker_base.set_registry(self.registry)
+        # Where untrusted code runs (strongly isolated WSL sandbox by default; host only for trusted/dev use).
+        self.executor = build_executor(config.sandbox, config.security, self.state_dir / "validate")
+        self._backend_checked = False
+        self._backend_lock = asyncio.Lock()
         protected = [PACKAGE_DIR] + ([Path(config_path)] if config_path else [])
         if LOCAL_PROFILE.exists():
             protected.append(LOCAL_PROFILE)  # machine profile (worker runtimes) is a control too
@@ -208,22 +220,33 @@ class Orchestrator:
             return
         try:
             self.recover(pid)
-            reaped = await reap_orphans(self.proc_dir, build_worker_env(self.cfg.security))
-            for msg in reaped:
-                self.log(pid, "recovery", msg)
-            failed = [m for m in reaped if m.startswith("KILL FAILED")]
-            if failed:
-                # Never reset, validate or start a replacement while an old worker may still be writing.
-                self.store.set_project_status(pid, ProjectStatus.WORKER_UNAVAILABLE,
-                                              f"recovery stopped: previous worker processes not confirmed dead: {failed}")
-                self.log(pid, "recovery_blocked", "stop the listed processes (or fix the kill command), then resume")
+            if not await self._reap_all(pid):
                 return
-            pruned = self.wt.prune_scratch(self.scratch_dir)
-            if pruned:
-                self.log(pid, "recovery", f"removed {pruned} stale validation checkout(s)")
             await self._run(pid)
         finally:
             lease.release()
+
+    async def _reap_all(self, pid: str) -> bool:
+        """Orphan cleanup run under the repository lease at EVERY entry point (start, run, resume, promote).
+
+        Uses the global process registry (all state folders, all repositories of this user) plus legacy
+        per-state records. Entries owned by a live orchestrator are never touched. Returns False -- and blocks the
+        project -- if any orphan could not be confirmed dead."""
+        reaped = await self.registry.reap(wsl_registry_kill)
+        reaped += await reap_orphans(self.proc_dir, build_worker_env(self.cfg.security))
+        for msg in reaped:
+            self.log(pid, "recovery", msg)
+        failed = [m for m in reaped if m.startswith(KILL_FAILED)]
+        if failed:
+            # Never reset, validate or start a replacement while an old process may still be writing.
+            self.store.set_project_status(pid, ProjectStatus.WORKER_UNAVAILABLE,
+                                          f"recovery stopped: previous processes not confirmed dead: {failed}")
+            self.log(pid, "recovery_blocked", "stop the listed processes (or fix the kill command), then resume")
+            return False
+        pruned = self.wt.prune_scratch(self.scratch_dir)
+        if pruned:
+            self.log(pid, "recovery", f"removed {pruned} stale validation checkout(s)")
+        return True
 
     # ------------------------------------------------------------ main loop
 
@@ -242,6 +265,8 @@ class Orchestrator:
         if lease is None:
             return
         try:
+            if not await self._reap_all(pid):
+                return
             await self._run(pid)
         finally:
             lease.release()
@@ -547,9 +572,9 @@ class Orchestrator:
             for f in scan_for_live_trading(ev.diff):
                 if not gate.check("live_trading_code", f"{tid}/{n}/{f.detail[:40]}", f.detail):
                     ev.security.append(f)
-            validator = Validator(self.cfg.security, approve_unlisted=lambda c: gate.check(
-                "run_unlisted_command", " ".join(c), f"run {' '.join(c)}"), scratch_dir=self.scratch_dir,
-                proc_dir=self.proc_dir)
+            await self._ensure_backend(pid)
+            validator = self._validator(approve_unlisted=lambda c: gate.check(
+                "run_unlisted_command", " ".join(c), f"run {' '.join(c)}"))
             # Validate a disposable checkout of exactly the committed head: hidden files are injected there,
             # never into the task worktree, and nothing survives an interrupted run.
             async with self._scratch(head) as vdir:
@@ -565,6 +590,11 @@ class Orchestrator:
             self.store.update_attempt(pid, tid, n, phase=AttemptPhase.VALIDATED, evidence=ev)
 
         # ---------------- phase: independent review
+        if resume_phase == AttemptPhase.REVIEWED and ev.review is not None and ev.review.valid \
+                and ev.review.reviewed_sha and ev.review.reviewed_sha != head:
+            self.log(pid, "review_invalidated", f"{tid} attempt {n}: review was for {ev.review.reviewed_sha[:10]}, "
+                     f"implementation is {head[:10]}; reviewing again")
+            resume_phase = AttemptPhase.VALIDATED
         if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.WORKED, AttemptPhase.IMPLEMENTED,
                             AttemptPhase.VALIDATED):
             self._check_pause(pid)
@@ -578,7 +608,17 @@ class Orchestrator:
         replace = {x.criterion_id for x in crit2} - RESERVED_CRITERIA  # ids are unique; reserved ids never replaced
         ev.criteria = [c for c in ev.criteria if c.criterion_id not in replace] + crit2
         ev.history = self._history(pid, tid, n)
-        decision = await supervisor.assess_task(ev)
+        decision = None
+        if self.cfg.supervisor.routine_local_decisions:
+            # Routine correction (failed tests, blocking review issues) needs no supervisor judgement: build the
+            # corrective instructions deterministically and save the (paid) supervisor call for acceptance,
+            # escalation and project assessment.
+            local = await MockSupervisor(self.cfg.supervisor).assess_task(ev)
+            if local.action == DecisionAction.REVISE:
+                decision = local.model_copy(update={"rationale": "routine revise (decided locally, no supervisor "
+                                                                 "call): " + local.rationale})
+        if decision is None:
+            decision = await supervisor.assess_task(ev)
         decision = self._sanitize_decision(decision, available, implementer, reviewer)
         decision = self._enforce_invariants(ev, decision)
         self.store.update_attempt(pid, tid, n, phase=AttemptPhase.DECIDED, evidence=ev, decision=decision)
@@ -612,10 +652,16 @@ class Orchestrator:
             problems.append("independent reviewer did not approve")
         if ev.review is not None and ev.review.blocking_issues(include_medium=False):
             problems.append("independent review has high/critical issues")
+        untrusted = False
+        if self.cfg.sandbox.require_strong_isolation:
+            hidden = [c for c in ev.criteria if c.criterion_id == HIDDEN_CRITERION]
+            if not hidden or not hidden[0].trusted:
+                untrusted = True
+                problems.append("no trusted acceptance verdict (isolated hidden-test harness) for this task")
         if not problems:
             return d
         rationale = "orchestrator invariant overrode supervisor ACCEPT: " + "; ".join(problems)
-        if violations or ev.reviewer is None or review_missing:  # needs a human / a reviewer, not a new attempt
+        if violations or ev.reviewer is None or review_missing or untrusted:  # needs a human, not a new attempt
             return TaskDecision(action=DecisionAction.ESCALATE, rationale=rationale)
         if ev.attempt >= ev.task.max_attempts:
             return TaskDecision(action=DecisionAction.FAIL, rationale=rationale)
@@ -654,6 +700,46 @@ class Orchestrator:
         elif decision.action == DecisionAction.ESCALATE:
             self.store.update_task(pid, tid, status=TaskStatus.BLOCKED)
         return decision
+
+    def _validator(self, approve_unlisted=None) -> Validator:
+        sb = self.cfg.sandbox
+        return Validator(self.cfg.security, approve_unlisted=approve_unlisted, scratch_dir=self.scratch_dir,
+                         proc_dir=self.proc_dir, executor=self.executor,
+                         limits=Limits(wall_s=sb.wall_s, mem_mb=sb.mem_mb, tasks=sb.tasks,
+                                       stdout_bytes=sb.stdout_bytes, stderr_bytes=sb.stderr_bytes),
+                         broker_limits=BrokerLimits(max_calls=sb.rpc_max_calls, per_call_s=sb.rpc_call_timeout_s,
+                                                    max_line_bytes=sb.rpc_max_line_bytes, wall_s=sb.wall_s))
+
+    async def _ensure_backend(self, pid: str) -> None:
+        """Fail closed unless the configured backend can actually enforce its guarantees."""
+        async with self._backend_lock:
+            await self._ensure_backend_locked(pid)
+
+    async def _ensure_backend_locked(self, pid: str) -> None:
+        if self._backend_checked:
+            return
+        if not self.executor.strong_isolation:
+            self._gate(pid).require("unsafe_host_validation", f"{pid}/host",
+                                    "run submission code on the Windows host WITHOUT isolation")
+            self.log(pid, "unsafe_backend", "validation runs on the host without isolation (trusted workloads only)")
+        else:
+            probe = await self.executor.probe()
+            blockers = []
+            if not probe.get("ok"):
+                blockers.append(f"sandbox probe failed: {probe.get('error') or probe}")
+            if not probe.get("limits_enforceable"):
+                blockers.append("cgroup memory/pids limits are not enforced for the sandbox slice")
+            if self.cfg.sandbox.toolchain not in (probe.get("toolchains") or []):
+                blockers.append(f"sandbox toolchain {self.cfg.sandbox.toolchain!r} not installed "
+                                "(run `py -m orchestrator sandbox setup`)")
+            if blockers:
+                raise SandboxUnavailable("isolated validation unavailable: " + "; ".join(blockers))
+            gc = await self.executor.call({"op": "gc", "min_age_s": 600}, timeout=60)
+            if gc.get("removed"):
+                self.log(pid, "recovery", f"removed {len(gc['removed'])} stale sandbox scratch dir(s)")
+            self.log(pid, "sandbox", f"isolated backend ready: bwrap={probe.get('bwrap')} "
+                     f"controllers={probe.get('delegated_controllers')} python={probe.get('python')}")
+        self._backend_checked = True
 
     @asynccontextmanager
     async def _scratch(self, ref: str):
@@ -705,21 +791,43 @@ class Orchestrator:
             self.log(pid, "review_skipped", f"{spec.id}: no independent reviewer available")
             return None
         last_error = ""
+        prompt = review_prompt(spec, implementer, ev.diff[:60_000], ev.validation)
+        binding = {"task": spec.id, "attempt": n, "reviewed_sha": validated_head, "reviewer": reviewer,
+                   "config_hash": self._review_config_hash(reviewer, prompt)}
         for try_no in (1, 2):
-            budget.check_worker_run()
-            self.log(pid, "review", f"{spec.id} attempt {n} -> {reviewer} (independent of {implementer})")
-            req = WorkerRequest(task_id=spec.id, attempt=n, role=WorkerRole.REVIEW, read_only=True,
-                                prompt=review_prompt(spec, implementer, ev.diff[:60_000], ev.validation),
-                                workdir=str(path), output_schema=REVIEW_SCHEMA, timeout_s=self.cfg.workers.timeout_s,
-                                log_path=str(log_base) + f"-review-{reviewer}-{try_no}.log",
-                                proc_dir=str(self.proc_dir))
-            try:
-                res = await self.workers[reviewer].run(req)
-                self._record_worker(budget, "review", res)
-            finally:
-                budget.release_worker_run()
-            if res.rate_limited:
-                raise WorkerUnavailable(f"{reviewer}: {res.error}")
+            res = None
+            cp = self.store.review_checkpoint(pid, spec.id, n)
+            if cp is not None:
+                if cp.get("binding") == binding and cp.get("try") == try_no:
+                    # Completed review already persisted for exactly this task/attempt/commit/config: reuse it.
+                    res = WorkerResult.model_validate(cp["result"])
+                    self.log(pid, "review_resume", f"{spec.id} attempt {n}: reusing checkpointed review "
+                             f"(try {try_no}, {reviewer} @ {str(validated_head)[:10]})")
+                elif cp.get("binding") != binding:
+                    self.log(pid, "review_invalidated", f"{spec.id} attempt {n}: stale review checkpoint discarded "
+                             f"(binding changed)")
+                    self.store.save_review_checkpoint(pid, spec.id, n, None)
+            if res is None:
+                budget.check_worker_run()
+                self.log(pid, "review", f"{spec.id} attempt {n} -> {reviewer} (independent of {implementer})")
+                req = WorkerRequest(task_id=spec.id, attempt=n, role=WorkerRole.REVIEW, read_only=True,
+                                    prompt=prompt, workdir=str(path), output_schema=REVIEW_SCHEMA,
+                                    timeout_s=self.cfg.workers.timeout_s,
+                                    log_path=str(log_base) + f"-review-{reviewer}-{try_no}.log",
+                                    proc_dir=str(self.proc_dir))
+                try:
+                    res = await self.workers[reviewer].run(req)
+                finally:
+                    budget.release_worker_run()
+                if res.rate_limited:
+                    self._record_worker(budget, "review", res)
+                    raise WorkerUnavailable(f"{reviewer}: {res.error}")
+                # Persist the completed review (and its usage) BEFORE any post-check: a crash from here on
+                # must not run the reviewer again.
+                with self.store.transaction():
+                    self._record_worker(budget, "review", res)
+                    self.store.save_review_checkpoint(pid, spec.id, n, {"binding": binding, "try": try_no,
+                                                                        "result": res.model_dump()})
             # A reviewer must not change anything -- neither the working tree nor HEAD.
             moved = self.wt.head(path)
             if validated_head and moved != validated_head:
@@ -745,16 +853,28 @@ class Orchestrator:
                     raise ValueError(f"reviewer run failed: {res.error}")
                 report = ReviewReport.model_validate(res.structured or json.loads(res.final_message))
                 report.valid = True  # validity is decided here, never by the worker
+                # binding is engine-set: it ties the review to the exact commit and review configuration
+                report.reviewed_sha = str(validated_head or "")
+                report.reviewer = str(reviewer)
+                report.config_hash = binding["config_hash"]
                 self.log(pid, "reviewed", f"{spec.id} attempt {n}: approved={report.approved} "
                          f"issues={[f'{i.severity}:{i.description[:60]}' for i in report.issues]}")
                 return report
             except Exception as exc:  # untrusted output that does not match the schema
                 last_error = f"{type(exc).__name__}: {str(exc)[:300]}"
                 self.log(pid, "review_invalid", f"{spec.id}: reviewer output invalid ({last_error}); retry {try_no}")
+            # next try: the failed try's checkpoint no longer applies
         # Exhausted retries are a blocking failure, not a low-severity note.
         return ReviewReport(approved=False, valid=False, summary=f"review could not be completed: {last_error}",
                             issues=[ReviewIssue(severity="high", file="", description="independent review could not be "
                                                 "completed", suggestion="re-run the review with an available worker")])
+
+    def _review_config_hash(self, reviewer: str, prompt: str) -> str:
+        w = self.workers.get(reviewer)
+        wcfg = getattr(w, "cfg", None)
+        wdump = wcfg.model_dump_json() if hasattr(wcfg, "model_dump_json") else repr(type(w).__name__)
+        blob = json.dumps({"prompt": prompt, "schema": REVIEW_SCHEMA, "worker": wdump}, sort_keys=True)
+        return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
     def _history(self, pid: str, tid: str, n: int) -> list[AttemptSummary]:
         out = []
@@ -787,7 +907,8 @@ class Orchestrator:
                                 status=TaskStatus(r["status"]), attempts=r["attempts"],
                                 last_decision=(TaskDecision.model_validate_json(r["last_decision_json"]).rationale
                                                if r["last_decision_json"] else "")) for r in rows]
-        validator = Validator(self.cfg.security, scratch_dir=self.scratch_dir, proc_dir=self.proc_dir)
+        await self._ensure_backend(pid)
+        validator = self._validator()
         hidden = dict(plan.project_hidden_files)
         assessed_sha = self.wt.head(integ)
         async with self._scratch(assessed_sha) as vdir:
@@ -800,6 +921,8 @@ class Orchestrator:
         decision = await supervisor.assess_project(ev)
         unfinished = [t.task_id for t in outcomes if t.status != TaskStatus.ACCEPTED]
         failed_c = [c.criterion_id for c in crit if not c.passed]
+        if self.cfg.sandbox.require_strong_isolation and hidden:
+            failed_c += [f"{c.criterion_id}(untrusted)" for c in crit if c.criterion_id == HIDDEN_CRITERION and not c.trusted]
         if decision.complete and (unfinished or failed_c):
             decision = ProjectDecision(complete=False, unmet=unfinished + failed_c, new_tasks=decision.new_tasks,
                                        rationale="orchestrator invariant overrode supervisor completion: "
@@ -832,6 +955,8 @@ class Orchestrator:
         lease = RepoLease(self.lease_dir)
         lease.acquire()  # raises LeaseHeld if another orchestrator process is active
         try:
+            if not await self._reap_all(pid):
+                raise WorkerUnavailable("orphaned processes could not be confirmed dead; refusing to promote")
             self._gate(pid).require("promote_to_base", f"{pid}/promote/{sha}",
                                     f"merge assessed commit {sha[:10]} into {self.wt.base_branch}")
             merged = self.wt.promote(sha)

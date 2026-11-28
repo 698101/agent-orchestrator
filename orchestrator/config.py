@@ -65,6 +65,9 @@ class SupervisorConfig(_Cfg):
     # Default role -> worker preference used by the mock supervisor.
     prefer: dict[str, str] = Field(default_factory=lambda: {"implement": "codex", "review": "claude"})
     rotate_after_failures: int = 2  # switch implementer after this many failed attempts
+    # Routine REVISE decisions (failed tests / blocking review issues) are made locally without a supervisor
+    # call; the supervisor (Fable, $25 budget) is consulted for acceptance, escalation and project assessment.
+    routine_local_decisions: bool = True
     anthropic: AnthropicSupervisorConfig = Field(default_factory=AnthropicSupervisorConfig)
 
 
@@ -75,6 +78,10 @@ class ClaudeWorkerConfig(_Cfg):
     effort: str | None = None
     implement_tools: str = "Read,Edit,Write,Glob,Grep,Bash"
     review_tools: str = "Read,Glob,Grep"
+    # "sandbox": Claude may run tests ONLY through the sandboxed runner (orchestrator/sandbox/worker_test.py).
+    # "host": legacy -- `allowed_bash` patterns run on the Windows host (untrusted code on the host; avoid).
+    # "none": no test execution at all.
+    test_runner: Literal["sandbox", "host", "none"] = "sandbox"
     allowed_bash: list[str] = Field(
         default_factory=lambda: ["Bash(py -m pytest:*)", "Bash(python -m pytest:*)", "Bash(pytest:*)"]
     )
@@ -126,6 +133,7 @@ class ApprovalConfig(_Cfg):
             "run_unlisted_command": "ask",
             "protected_path_change": "deny",
             "live_trading_code": "deny",
+            "unsafe_host_validation": "ask",  # running submission code on the host (no isolation)
         }
     )
 
@@ -147,6 +155,31 @@ class SecurityConfig(_Cfg):
         ]
     )
     max_output_chars: int = 200_000
+    worker_stdout_bytes: int = 4_000_000  # bounded streaming capture per worker run (head + tail kept)
+    worker_stderr_bytes: int = 1_000_000
+
+
+class SandboxConfig(_Cfg):
+    """Where untrusted code (validation, hidden acceptance, worker test runs) executes."""
+
+    # "wsl-sandbox": bubblewrap + limit-enforcing systemd scope in WSL (strong isolation, trusted verdicts).
+    # "host": NO isolation -- trusted workloads / tests only; requires approval `unsafe_host_validation`.
+    backend: Literal["wsl-sandbox", "host"] = "wsl-sandbox"
+    # Acceptance requires a trusted (strongly isolated) hidden-test verdict. Only tests/dev may turn this off.
+    require_strong_isolation: bool = True
+    wsl_exe: str = "wsl.exe"
+    distro: str | None = None
+    user: str | None = None
+    mount_root: str = "/mnt/"
+    toolchain: str = "default"  # installed by `orch sandbox setup`
+    wall_s: float = 300
+    mem_mb: int = 1024
+    tasks: int = 128
+    stdout_bytes: int = 1_000_000
+    stderr_bytes: int = 1_000_000
+    rpc_max_calls: int = 20_000
+    rpc_call_timeout_s: float = 20.0
+    rpc_max_line_bytes: int = 1_000_000
 
 
 class OrchestratorConfig(_Cfg):
@@ -160,6 +193,7 @@ class OrchestratorConfig(_Cfg):
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
     approvals: ApprovalConfig = Field(default_factory=ApprovalConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
 
 
 # Machine profile: worker runtime details for this computer (e.g. Codex lives in WSL).

@@ -132,8 +132,12 @@ class WslRuntime:
         return env
 
     def command(self, cmd: list[str], *, cwd_linux: str | None, timeout_s: float | None,
-                pidfile_linux: str | None, env_extra: dict[str, str] | None = None) -> list[str]:
-        """argv for wsl.exe that runs `cmd` in Linux with an isolated env and a Linux-side timeout."""
+                pidfile_linux: str | None, env_extra: dict[str, str] | None = None,
+                scope_unit: str | None = None) -> list[str]:
+        """argv for wsl.exe that runs `cmd` in Linux with an isolated env and a Linux-side timeout.
+
+        With `scope_unit`, the process runs in its own transient systemd user scope (cgroup): every descendant,
+        including ones that call setsid(), stays inside it and is killed with it (verified by the helper)."""
         argv = self.base()
         if cwd_linux:
             argv += ["--cd", cwd_linux]
@@ -141,11 +145,21 @@ class WslRuntime:
         inner = ["env", "-i", *[f"{k}={v}" for k, v in self.linux_env(env_extra).items()], *cmd]
         if timeout_s:
             inner = ["timeout", "-k", "15", f"{int(timeout_s)}s", *inner]
+        if scope_unit:
+            if not (scope_unit.startswith("orch-wrk-") and scope_unit.endswith(".scope")):
+                raise ValueError(f"bad scope unit {scope_unit!r}")
+            inner = ["systemd-run", "--user", "--scope", "--quiet", "--slice=orchwrk.slice", f"--unit={scope_unit}",
+                     "--", *inner]
         if pidfile_linux:
             argv += ["sh", "-c", _WRAPPER, pidfile_linux, *inner]
         else:
             argv += inner
         return argv
+
+    def helper_argv(self) -> list[str]:
+        """The trusted Linux helper (verified cgroup kill / listing), the same one the sandbox uses."""
+        helper = to_linux_path(Path(__file__).resolve().parent.parent / "sandbox" / "helper.py", self.cfg.mount_root)
+        return [*self.base(), "-e", "/usr/bin/python3", "-I", helper]
 
     def kill_command(self, pidfile_linux: str) -> list[str]:
         return [*self.base(), "-e", "sh", "-c", _KILLER, pidfile_linux]

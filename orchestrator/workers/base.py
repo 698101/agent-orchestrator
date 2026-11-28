@@ -34,6 +34,9 @@ class ProcResult:
     duration_s: float
     timed_out: bool
     orphans_killed: int = 0
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    output_limit_exceeded: bool = False
 
 
 def _kill_tree(pid: int) -> None:
@@ -205,6 +208,68 @@ async def reap_orphans(proc_dir: Path, env: dict[str, str]) -> list[str]:
 
 CLEANUP_FAILED = "CLEANUP FAILED"
 DRAIN_TIMEOUT_S = 15.0
+DEFAULT_STDOUT_LIMIT = 4_000_000  # bytes retained (head + tail)
+DEFAULT_STDERR_LIMIT = 1_000_000
+HARD_LIMIT_FACTOR = 4  # a process producing more than limit * factor bytes is terminated
+
+_REGISTRY = None  # orchestrator.registry.ProcessRegistry, installed by the engine / CLI
+
+
+def set_registry(registry) -> None:
+    global _REGISTRY
+    _REGISTRY = registry
+
+
+def get_registry():
+    return _REGISTRY
+
+
+class BoundedBuffer:
+    """Keeps the first and last `limit/2` bytes of a stream; counts everything. Never grows past `limit`."""
+
+    def __init__(self, limit: int):
+        self.limit = max(int(limit), 64)
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total = 0
+
+    def add(self, data: bytes) -> None:
+        self.total += len(data)
+        half = self.limit // 2
+        if len(self.head) < half:
+            take = data[: half - len(self.head)]
+            self.head += take
+            data = data[len(take):]
+        if data:
+            self.tail += data
+            if len(self.tail) > half:
+                del self.tail[: len(self.tail) - half]
+
+    @property
+    def truncated(self) -> bool:
+        return self.total > self.limit
+
+    def text(self) -> str:
+        if not self.truncated:
+            return (bytes(self.head) + bytes(self.tail)).decode("utf-8", errors="replace")
+        skipped = self.total - len(self.head) - len(self.tail)
+        return (bytes(self.head).decode("utf-8", errors="replace")
+                + f"\n...[TRUNCATED: {skipped} of {self.total} bytes omitted]...\n"
+                + bytes(self.tail).decode("utf-8", errors="replace"))
+
+
+def _resume_suspended(pid: int) -> bool:  # pragma: no cover - Windows only
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    h = k32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+    if not h:
+        return False
+    try:
+        return ctypes.WinDLL("ntdll").NtResumeProcess(wintypes.HANDLE(h)) == 0
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(h))
 
 
 async def run_process(
@@ -221,42 +286,101 @@ async def run_process(
     label: str = "",
     require_containment: bool = False,
     cleanup: Callable[[], Awaitable[bool]] | None = None,
+    stdout_limit: int = DEFAULT_STDOUT_LIMIT,
+    stderr_limit: int = DEFAULT_STDERR_LIMIT,
+    wsl_scope: dict | None = None,
 ) -> ProcResult:
-    """Run a child process without a shell and capture its output.
+    """Run a child process without a shell and capture its output with bounded memory.
 
-    On every exit path the whole process tree is terminated (per-run job / process group), and an optional
-    `cleanup` coroutine (e.g. verified WSL process-group kill) must report success. If termination cannot be
-    confirmed, the durable `proc_record` is KEPT for recovery and WorkerUnavailable is raised (or the
-    cancellation propagates), so no caller proceeds while an old process may still be running."""
+    * Windows: the child is created SUSPENDED, put in its own kill-on-close Job Object, registered in the global
+      process registry, and only then resumed -- no descendant can start outside the job.
+    * Output is streamed into head+tail buffers of `stdout_limit` / `stderr_limit` bytes; a child that keeps
+      producing output past `limit * HARD_LIMIT_FACTOR` is terminated (`output_limit_exceeded`).
+    * `wsl_scope` ({"units": [...], ...}) is registered BEFORE the child starts, so a crash at any point leaves a
+      record recovery can act on.
+    * On every exit path the whole tree is terminated and `cleanup` (e.g. verified WSL scope kill) must succeed;
+      otherwise the records are kept and WorkerUnavailable("CLEANUP FAILED ...") is raised."""
     start = time.monotonic()
+    registry = _REGISTRY
+    scope_eid = registry.register("wsl-scope", label=label, **wsl_scope) if (registry and wsl_scope) else None
     kwargs: dict = {}
     if os.name != "nt":  # pragma: no cover
         kwargs["start_new_session"] = True
     job = _new_job()
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=cwd,
-        env=env,
-        stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        **kwargs,
-    )
-    contained = bool(job and job.assign(proc.pid))
-    if require_containment and not contained:
-        _kill_tree(proc.pid)
-        await proc.communicate()
+    suspended = os.name == "nt" and job is not None
+    if suspended:
+        kwargs["creationflags"] = 0x00000004  # CREATE_SUSPENDED
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=cwd, env=env,
+            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **kwargs)
+    except BaseException:
+        if scope_eid:
+            registry.remove(scope_eid)
         if job:
             job.terminate_and_close()
+        raise
+    contained = bool(job and job.assign(proc.pid))
+    win_eid = None
+    if registry is not None:
+        from ..registry import process_created
+        win_eid = registry.register("win" if os.name == "nt" else "posix", label=label, pid=proc.pid,
+                                    created=process_created(proc.pid), contained=contained)
+    if require_containment and not contained:
+        _kill_tree(proc.pid)
+        if job:
+            job.terminate_and_close()
+        await proc.wait()
+        if win_eid:
+            registry.remove(win_eid)
+        if scope_eid:
+            registry.remove(scope_eid)
         raise WorkerUnavailable("could not place child process in a kill-on-close job object; refusing to run "
                                 "uncontained (fail closed)")
     if proc_record is not None:
         _write_record(proc_record, {"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None,
                                     "contained": contained, "kill_argv": kill_argv, "label": label,
                                     "started": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    if suspended and not _resume_suspended(proc.pid):
+        _kill_tree(proc.pid)
+        job.terminate_and_close()
+        raise WorkerUnavailable("could not resume suspended child process")
+
+    out = BoundedBuffer(stdout_limit)
+    err = BoundedBuffer(stderr_limit)
+    over = asyncio.Event()
+
+    async def pump(stream, buf: BoundedBuffer, limit: int) -> None:
+        while True:
+            chunk = await stream.read(65536)
+            if not chunk:
+                return
+            buf.add(chunk)
+            if buf.total > limit * HARD_LIMIT_FACTOR:
+                over.set()
+                return  # stop reading; the process will be terminated
+
+    async def feed() -> None:
+        if stdin_text is None:
+            return
+        try:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+
+    readers = [asyncio.ensure_future(pump(proc.stdout, out, stdout_limit)),
+               asyncio.ensure_future(pump(proc.stderr, err, stderr_limit))]
+    feeder = asyncio.ensure_future(feed())
 
     async def finish() -> tuple[bool, int]:
-        """Terminate descendants and run the verified cleanup. Returns (confirmed, orphans_killed)."""
+        """Terminate descendants, run the verified cleanup, drain readers with a bound."""
         orphans = 0
         if job is not None:
             orphans = max(job.terminate_and_close(), 0)
@@ -268,59 +392,77 @@ async def run_process(
                 ok = bool(await cleanup())
             except Exception:
                 ok = False
+        done, pending = await asyncio.wait(readers + [feeder], timeout=DRAIN_TIMEOUT_S)
+        for t in pending:
+            t.cancel()
+        if pending:
+            ok = False  # something still holds the pipes: the tree is not provably gone
         return ok, orphans
 
+    def forget(confirmed: bool) -> None:
+        if not confirmed:
+            return
+        if proc_record is not None:
+            proc_record.unlink(missing_ok=True)
+        if win_eid:
+            registry.remove(win_eid)
+        if scope_eid:
+            registry.remove(scope_eid)
+
     timed_out = False
-    drain_stuck = False
+    limit_hit = False
+    waiter = asyncio.ensure_future(proc.wait())
+    overflow = asyncio.ensure_future(over.wait())
     try:
-        out_b, err_b = await asyncio.wait_for(
-            proc.communicate(stdin_text.encode("utf-8") if stdin_text is not None else None), timeout=timeout_s
-        )
-    except asyncio.TimeoutError:
-        timed_out = True
-        if on_kill:  # e.g. kill the Linux process group behind wsl.exe
-            await on_kill()
-        # Kill the whole tree (job / original process group) BEFORE draining, then drain with a bound: a
-        # descendant holding the pipes open must not hang the orchestrator before cleanup runs.
-        if job is not None:
-            job.terminate()
-        _kill_tree(proc.pid)
-        try:
-            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=DRAIN_TIMEOUT_S)
-        except asyncio.TimeoutError:
-            out_b, err_b = b"", b"[output pipes still held open after kill; cleanup unconfirmed]"
-            drain_stuck = True
+        done, _ = await asyncio.wait([waiter, overflow], timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
+        if waiter not in done:
+            if overflow in done:
+                limit_hit = True
+            else:
+                timed_out = True
+            if on_kill:  # e.g. kill the Linux cgroup behind wsl.exe
+                await on_kill()
+            if job is not None:
+                job.terminate()
+            _kill_tree(proc.pid)
+            try:
+                await asyncio.wait_for(waiter, timeout=DRAIN_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                pass
     except asyncio.CancelledError:
         if on_kill:
             await asyncio.shield(on_kill())
         _kill_tree(proc.pid)
         confirmed, _ = await asyncio.shield(finish())
-        if proc_record is not None and confirmed:
-            proc_record.unlink(missing_ok=True)
+        forget(confirmed)
         raise
+    finally:
+        overflow.cancel()
     confirmed, orphans = await finish()
-    if drain_stuck:
-        confirmed = False  # something still holds the child's pipes: we cannot claim the tree is gone
+    if not waiter.done():
+        confirmed = False
     if not confirmed:
         raise WorkerUnavailable(f"{CLEANUP_FAILED}: could not confirm that all processes of {label or argv[0]} "
-                                f"terminated; process record kept for recovery ({proc_record})")
-    if proc_record is not None:
-        proc_record.unlink(missing_ok=True)
+                                f"terminated; recovery records kept")
+    forget(True)
     res = ProcResult(
         proc.returncode,
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
+        out.text(),
+        err.text(),
         time.monotonic() - start,
         timed_out,
         orphans,
+        stdout_truncated=out.truncated,
+        stderr_truncated=err.truncated,
+        output_limit_exceeded=limit_hit,
     )
     if log_path:
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "w", encoding="utf-8") as fh:
-            fh.write(f"$ {' '.join(argv)}\n# cwd={cwd} rc={res.returncode} timed_out={timed_out} "
-                     f"duration={res.duration_s:.1f}s orphans_killed={orphans}\n")
+        with open(log_path, "w", encoding="utf-8") as fh:  # bounded: built only from the bounded buffers
+            fh.write(f"$ {' '.join(argv)[:4000]}\n# cwd={cwd} rc={res.returncode} timed_out={timed_out} "
+                     f"output_limit_exceeded={limit_hit} duration={res.duration_s:.1f}s orphans_killed={orphans}\n")
             if stdin_text:
-                fh.write("----- stdin -----\n" + stdin_text + "\n")
+                fh.write("----- stdin -----\n" + stdin_text[:200_000] + "\n")
             fh.write("----- stdout -----\n" + res.stdout + "\n----- stderr -----\n" + res.stderr)
     return res
 

@@ -39,7 +39,8 @@ constrained; low = hardening/nit. Set approved=true only if you find no high/cri
 Respond ONLY with JSON matching the provided schema."""
 
 
-async def main(worker_name: str, out: Path | None) -> int:
+async def main(worker_name: str, out: Path | None, prompt_file: Path | None = None) -> int:
+    prompt = prompt_file.read_text(encoding="utf-8") if prompt_file else PROMPT
     cfg = load_config(None)
     worker = build_workers(cfg)[worker_name]
     ok, info = await worker.check_available()
@@ -51,8 +52,8 @@ async def main(worker_name: str, out: Path | None) -> int:
     try:
         head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
         res = await worker.run(WorkerRequest(task_id="audit", attempt=1, role=WorkerRole.REVIEW, read_only=True,
-                                             prompt=PROMPT, workdir=str(wt), output_schema=REVIEW_SCHEMA,
-                                             timeout_s=1800, log_path=str(wt.parent / "audit.log")))
+                                             prompt=prompt, workdir=str(wt), output_schema=REVIEW_SCHEMA,
+                                             timeout_s=3600, log_path=str(wt.parent / "audit.log")))
         dirty = subprocess.run(["git", "status", "--porcelain"], cwd=wt, capture_output=True, text=True).stdout.strip()
         print(f"audit of {head}: ok={res.ok} {res.duration_s:.0f}s tokens={res.usage.total} worktree_unchanged={not dirty}")
         if not res.ok:
@@ -69,8 +70,8 @@ async def main(worker_name: str, out: Path | None) -> int:
 
 
 if __name__ == "__main__":
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    out = Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv else None
-    if out and str(out) in args:
-        args.remove(str(out))
-    sys.exit(asyncio.run(main(args[0] if args else "codex", out)))
+    argv = sys.argv[1:]
+    out = Path(argv[argv.index("--out") + 1]) if "--out" in argv else None
+    pf = Path(argv[argv.index("--prompt") + 1]) if "--prompt" in argv else None
+    args = [a for a in argv if not a.startswith("--") and a not in (str(out), str(pf))]
+    sys.exit(asyncio.run(main(args[0] if args else "codex", out, pf)))

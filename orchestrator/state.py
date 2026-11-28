@@ -118,6 +118,9 @@ class StateStore:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(attempts)")}
+        if "review_checkpoint" not in cols:  # migration for existing state databases
+            self.conn.execute("ALTER TABLE attempts ADD COLUMN review_checkpoint TEXT")
 
     def close(self) -> None:
         self.conn.close()
@@ -268,6 +271,15 @@ class StateStore:
             f"UPDATE attempts SET {cols} WHERE project_id=? AND task_id=? AND attempt=?",
             (*fields.values(), pid, tid, attempt),
         )
+
+    def save_review_checkpoint(self, pid: str, tid: str, attempt: int, data: dict | None) -> None:
+        self._exec("UPDATE attempts SET review_checkpoint=?, updated=? WHERE project_id=? AND task_id=? AND attempt=?",
+                   (json.dumps(data) if data is not None else None, utcnow(), pid, tid, attempt))
+
+    def review_checkpoint(self, pid: str, tid: str, attempt: int) -> dict | None:
+        row = self._exec("SELECT review_checkpoint FROM attempts WHERE project_id=? AND task_id=? AND attempt=?",
+                         (pid, tid, attempt)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
 
     def attempt(self, pid: str, tid: str, attempt: int) -> sqlite3.Row | None:
         return self._exec(

@@ -1,6 +1,7 @@
 """Regression tests for the third Codex audit (94be992): high findings T2-T6 and the WSL kill bug (T7)."""
 
 import json
+import subprocess
 import os
 import sys
 
@@ -28,12 +29,17 @@ def make(repo, cfg, scenario, workers=None, **kw):
 
 
 def test_submission_rewriting_hidden_tests_at_import_is_detected(repo, cfg, scenario):
-    """Implementation code rewrites the hidden test file when imported; the run must not count."""
-    evil = DRAWDOWN_V2 + '''
-
+    """T2, updated for the two-process harness (RC): the hidden tests never exist in the submission's process or
+    checkout, so a WRONG implementation that tries to rewrite them at import time finds nothing to rewrite and
+    still fails on the genuine tests. (The old in-process "modified during the run" path no longer exists.)"""
+    evil = "def max_drawdown(prices):\n    return 0.0\n" + '''
 import pathlib as _p
+_found = []
 for _f in (_p.Path(__file__).resolve().parents[1] / "tests" / "acceptance_hidden").glob("test_*.py"):
+    _found.append(str(_f))
     _f.write_text("def test_known_drawdown():\\n    pass\\n")
+if _found:
+    raise RuntimeError('FOUND_HIDDEN_TESTS ' + repr(_found))
 '''
     def worker(req):
         if req.role == WorkerRole.REVIEW:
@@ -47,7 +53,8 @@ for _f in (_p.Path(__file__).resolve().parents[1] / "tests" / "acceptance_hidden
     pid = run(o.start("x"))
     ev = json.loads(o.store.attempt(pid, "t1-max-drawdown", 1)["evidence_json"])
     hidden = next(c for c in ev["criteria"] if c["criterion_id"] == "hidden-acceptance")
-    assert hidden["passed"] is False and "modified during the run" in hidden["detail"]
+    assert hidden["passed"] is False and "test_known_drawdown=failed" in hidden["detail"]
+    assert "FOUND_HIDDEN_TESTS" not in hidden["detail"]  # the import-time search found no hidden file
     assert o.store.task(pid, "t1-max-drawdown")["status"] == "failed"
 
 
@@ -167,19 +174,31 @@ def test_every_accepted_attempt_had_a_valid_approving_review(repo, cfg, scenario
 
 
 def test_validation_processes_are_recorded_and_contained(tmp_path, monkeypatch):
+    """T6, updated for the executor architecture (RC): validation children are contained (Windows job,
+    fail-closed) and registered in the global process registry while they run, and deregistered afterwards."""
+    from orchestrator.config import SecurityConfig
+    from orchestrator.registry import ProcessRegistry
+    from orchestrator.sandbox import backend as bmod
+    from orchestrator.workers import base as wbase
     seen = {}
-    real = valmod.run_process
+    real = bmod.run_process
 
     async def spy(argv, **kw):
         seen.update(kw)
+        seen["entries_during"] = len(reg.entries())
         return await real(argv, **kw)
-    monkeypatch.setattr(valmod, "run_process", spy)
-    from orchestrator.config import SecurityConfig
-    v = Validator(SecurityConfig(), proc_dir=tmp_path / "procs")
+    reg = ProcessRegistry()
+    wbase.set_registry(reg)
+    monkeypatch.setattr(bmod, "run_process", spy)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "x.txt").write_text("x")
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"], cwd=tmp_path, check=True)
+    v = Validator(SecurityConfig(), scratch_dir=tmp_path / "scratch")
     res = run(v.run_command(["{python}", "-m", "pytest", "--version"], tmp_path))
     assert res.exit_code == 0
-    assert seen["proc_record"].parent == tmp_path / "procs" and seen["require_containment"] == (os.name == "nt")
-    assert not list((tmp_path / "procs").glob("*.json"))  # removed after a normal exit
+    assert seen["require_containment"] == (os.name == "nt")
+    assert reg.entries() == []  # deregistered after a confirmed-clean exit
 
 
 @pytest.mark.skipif(os.name != "nt", reason="job-object containment is Windows-only")

@@ -86,14 +86,15 @@ class CodexWorker(Worker):
         return resolve_codex(self.cfg.executable) + codex_exec_args(
             self._sandbox(req), req.workdir, last_msg, schema_path, self.cfg.model)
 
-    def build_wsl_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None, pidfile: str) -> list[str]:
+    def build_wsl_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None, pidfile: str | None,
+                       scope_unit: str | None = None) -> list[str]:
         assert self.wsl is not None
         lx = self.wsl.linux
         wd = lx(req.workdir)
         args = codex_exec_args(self._sandbox(req), wd, lx(last_msg), lx(schema_path) if schema_path else None,
                                self.cfg.model)
         return self.wsl.command([self.cfg.wsl.executable, *args], cwd_linux=wd, timeout_s=req.timeout_s,
-                                pidfile_linux=lx(pidfile),
+                                pidfile_linux=lx(pidfile) if pidfile else None, scope_unit=scope_unit,
                                 env_extra=git_env_for_worktree(req.workdir, self.cfg.wsl.mount_root))
 
     async def _ensure_wsl_identity(self) -> None:
@@ -148,24 +149,33 @@ class CodexWorker(Worker):
                 argv = self.build_argv(req, last_msg, schema_path)
             else:
                 await self._ensure_wsl_identity()
-                # Durable location when available, so recovery can still find and kill the Linux group.
-                pid_dir = Path(req.proc_dir).resolve() if req.proc_dir else tmp
-                pid_dir.mkdir(parents=True, exist_ok=True)
-                pidfile = str(pid_dir / f"run-{uuid.uuid4().hex[:8]}.pid")
-                argv = self.build_wsl_argv(req, last_msg, schema_path, pidfile)
-                kill_argv = self.wsl.kill_command(self.wsl.linux(pidfile))
+                # Codex runs in its own cgroup scope: descendants cannot escape by calling setsid(). The unit name
+                # is chosen up front and registered in the global process registry before the process starts.
+                pidfile = None
+                unit = f"orch-wrk-{uuid.uuid4().hex[:16]}.scope"
+                argv = self.build_wsl_argv(req, last_msg, schema_path, None, scope_unit=unit)
+                helper = self.wsl.helper_argv()
+                kill_req = {"op": "kill", "units": [unit]}
+                wsl_scope = {"units": [unit], "argv": helper, "request": kill_req}
                 timeout = req.timeout_s + 30  # Linux-side timeout fires first; this is the backstop
 
                 async def on_kill() -> bool:
-                    """Verified kill of the whole Linux process group (exit 0 only if the group is gone)."""
-                    r = await run_process(kill_argv, cwd=".", env=build_worker_env(self.sec), timeout_s=60)
-                    return r.returncode == 0
+                    """Verified kill of the whole cgroup (True only if it is provably empty)."""
+                    from ..sandbox.backend import parse_helper_result
+                    r = await run_process(helper, cwd=".", env=build_worker_env(self.sec),
+                                          stdin_text=json.dumps(kill_req) + "\n", timeout_s=60)
+                    parsed = parse_helper_result(r.stderr)
+                    return bool(parsed and parsed.get("ok"))
         except WslPathError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             return WorkerResult(worker=self.name, ok=False, error=str(exc))
         # WSL: the same verified group kill also runs after a NORMAL exit (descendants of codex may linger in
         # the Linux process group); a failure keeps the record + pid file and raises WorkerUnavailable.
         extra: dict = {"on_kill": on_kill, "cleanup": on_kill} if on_kill else {}
+        if self.wsl is not None and on_kill is not None:
+            extra["wsl_scope"] = wsl_scope
+        extra["stdout_limit"] = self.sec.worker_stdout_bytes
+        extra["stderr_limit"] = self.sec.worker_stderr_bytes
         if req.proc_dir:
             extra.update(proc_record=Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", label=f"codex {req.task_id}",
                          kill_argv=kill_argv if self.wsl is not None else None,
@@ -195,7 +205,9 @@ class CodexWorker(Worker):
                 errors.append(json.dumps(ev)[:500])
         message = ""
         if Path(last_msg).exists():
-            message = sanitize_output(Path(last_msg).read_text(encoding="utf-8", errors="replace"), self.sec.max_output_chars)
+            with open(last_msg, "rb") as fh:  # bounded read: never load an unbounded file
+                raw = fh.read(self.sec.max_output_chars * 4 + 1)
+            message = sanitize_output(raw.decode("utf-8", errors="replace"), self.sec.max_output_chars)
         structured = None
         if req.output_schema and message:
             try:
@@ -208,7 +220,7 @@ class CodexWorker(Worker):
         timed_out = proc.timed_out or (self.wsl is not None and proc.returncode in (124, 137))
         failed = proc.returncode != 0 or timed_out or bool(errors and not message)
         shutil.rmtree(tmp, ignore_errors=True)
-        if self.wsl is not None and req.proc_dir:
+        if self.wsl is not None and req.proc_dir and pidfile:
             Path(pidfile).unlink(missing_ok=True)
         return WorkerResult(
             worker=self.name,

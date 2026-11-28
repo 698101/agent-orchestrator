@@ -216,6 +216,48 @@ def cmd_trust_controls(args) -> None:
     print("baseline updated; `orch resume` may continue")
 
 
+def _executor(args):
+    from .sandbox.backend import WslSandboxExecutor
+    cfg = load_config(getattr(args, "config", None))
+    import tempfile
+    return cfg, WslSandboxExecutor(cfg.sandbox, cfg.security, Path(tempfile.gettempdir()) / "orch-sandbox-cli")
+
+
+def cmd_sandbox_setup(args) -> None:
+    """Install the offline pytest toolchain into WSL (copied from this machine's Python; no network)."""
+    import tempfile
+    from .sandbox.backend import toolchain_tar
+    from .workers.wsl import to_linux_path
+    cfg, ex = _executor(args)
+    tmp = Path(tempfile.mkdtemp())
+    tar, digest = toolchain_tar(tmp / "toolchain.tar")
+    res = asyncio.run(ex.call({"op": "install_toolchain", "name": cfg.sandbox.toolchain,
+                               "tar": to_linux_path(tar, cfg.sandbox.mount_root)}, timeout=300))
+    print(json.dumps({**res, "source_digest": digest}, indent=1))
+    sys.exit(0 if res.get("ok") else 1)
+
+
+def cmd_sandbox_doctor(args) -> None:
+    """Probe the isolated backend and report exactly what is (not) enforceable."""
+    cfg, ex = _executor(args)
+    info = asyncio.run(ex.probe())
+    info["toolchain_installed"] = cfg.sandbox.toolchain in (info.get("toolchains") or [])
+    print(json.dumps(info, indent=1))
+    sys.exit(0 if info.get("ok") and info["toolchain_installed"] else 1)
+
+
+def cmd_reap(args) -> None:
+    """Clean up processes left by crashed orchestrators (global registry; never touches live runs)."""
+    from .registry import ProcessRegistry
+    from .sandbox.backend import wsl_registry_kill
+    from .workers import base
+    reg = ProcessRegistry()
+    base.set_registry(reg)
+    log = asyncio.run(reg.reap(wsl_registry_kill))
+    print("\n".join(log) or "nothing to reap")
+    sys.exit(1 if any(l.startswith("KILL FAILED") for l in log) else 0)
+
+
 def cmd_demo(args) -> None:
     from .demo import run_demo
     workdir = args.workdir or str(Path(__file__).resolve().parent.parent / "demo-runs" / ("live" if args.live else "offline"))
@@ -255,6 +297,11 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("trust-controls", help="re-trust orchestrator code/config after reviewing changes")
     repo_args(p, False); p.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     p.set_defaults(fn=cmd_trust_controls)
+    p = sub.add_parser("sandbox", help="isolated validation backend: setup | doctor")
+    p.add_argument("action", choices=["setup", "doctor"]); p.add_argument("--config", default=None)
+    p.set_defaults(fn=lambda a: cmd_sandbox_setup(a) if a.action == "setup" else cmd_sandbox_doctor(a))
+    p = sub.add_parser("reap", help="clean up orphaned processes from crashed orchestrators")
+    p.set_defaults(fn=cmd_reap)
     p = sub.add_parser("demo", help="run the end-to-end demo on the sample project")
     p.add_argument("--live", action="store_true", help="use the real Codex and Claude Code CLIs")
     p.add_argument("--workdir", default=None); p.set_defaults(fn=cmd_demo)

@@ -24,8 +24,11 @@ CLIs on your existing subscriptions.
 
 ```powershell
 cd agent-orchestrator
-py -m pytest -q                       # 102 offline tests (fake workers, simulated supervisor)
+py -m pytest -q                       # 146 tests: orchestration logic + adversarial tests on the real sandbox
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
+py -m orchestrator sandbox setup      # one-time: install the offline pytest toolchain into the WSL sandbox
+py -m orchestrator sandbox doctor     # verifies isolation limits are ACTUALLY enforced (fails closed if not)
+py -m orchestrator reap               # clean up processes left by crashed orchestrators (never live runs)
 py examples/verify_workers.py         # live: each worker does a tiny implement + read-only review
 py -m orchestrator demo               # offline end-to-end demo (deterministic scripted workers)
 py -m orchestrator demo --live        # same scenario with the real Codex + Claude Code CLIs
@@ -171,6 +174,12 @@ If it reached Claude Code, Claude Code would switch from subscription billing to
 - The project is suspended (`suspended_budget`) **before** any request whose estimate would cross `suspend_fraction` of the limit. There is a warning event at `warn_fraction`.
 - `max_worker_runs` is a hard iteration cap across implement and review runs.
 - Worker CLI usage is logged as non-billable. The "notional" list-price figure Claude Code reports is kept for visibility only.
+- **Supervisor calls are reserved for judgement** (`supervisor.routine_local_decisions`, default on). Routine
+  corrections (failed tests, blocking review issues) are decided locally with deterministic corrective
+  instructions, so Codex and Claude iterate without a supervisor call. The supervisor is consulted for the plan,
+  for acceptance, for escalation and for the project verdict. The demo uses 5 simulated supervisor calls
+  (about $0.20 simulated) against the planned $25 Fable budget, and every request is estimated at its full
+  `max_tokens` ceiling before it is sent.
 - Context compression (`context.py`) shrinks evidence to `context_token_budget`. Simulated prompt caching reports cache writes and then cache reads.
 - Raise a limit in config, then `orch resume`.
 
@@ -186,7 +195,19 @@ If it reached Claude Code, Claude Code would switch from subscription billing to
 - **Approvals** (`[approvals.policy]`, values `auto` / `ask` / `deny`): `promote_to_base`, `delete_worktree` and `run_unlisted_command` default to **ask**. `protected_path_change` and `live_trading_code` default to **deny**. A pending approval pauses the project until `orch approve <id>`.
 - **No live trading**: added diff lines are scanned for broker and order APIs (`submit_order`, alpaca, ib_insync, ccxt…). Matches are denied and escalated.
 - **Provider limits**: usage-limit and auth errors put the project in `worker_unavailable`. The engine never retries around them or switches auth.
-- **Open limitation (audit findings #1 and #2)**: validation runs the project's tests, which the agents wrote, *on the host*, outside the CLI sandboxes. A hostile `conftest.py` could read or write the user's files or neuter the hidden acceptance tests. Until validation runs in an OS-level sandbox (container, VM or AppContainer), use the orchestrator only on workloads you'd be willing to run yourself. See [docs/AUDIT.md](docs/AUDIT.md).
+- **Execution isolation**: every validation command, the hidden acceptance tests, and Claude's own test runs
+  execute in a disposable WSL sandbox: bubblewrap namespaces with no network, no host or personal files and a
+  read-only system, inside a cgroup scope that enforces memory, process-count and time limits and is verified
+  empty on teardown. Adversarial tests demonstrate each property (see [docs/SANDBOX_PLAN.md](docs/SANDBOX_PLAN.md)).
+  If the sandbox can't enforce its limits, validation **fails closed** and names the blocker. The `host` backend
+  exists for trusted workloads only, is approval-gated, and never yields trusted evidence.
+- **Trusted acceptance**: hidden tests run in a separate harness sandbox and call the submission (an RPC server in
+  its own sandbox) through a bounded JSON broker. The submission can't see the tests or touch the verdict. Its own
+  test results are treated as untrusted evidence. By default (`sandbox.require_strong_isolation`), nothing is
+  accepted without a trusted verdict.
+- **Remaining limitations**: WSL user namespaces are not a VM boundary; there's no CPU quota (the wall-clock
+  limit applies); Codex's own command sandbox is vendor-provided and allows WSL filesystem reads; hidden tests
+  must use plain-data interfaces. See [docs/SANDBOX_PLAN.md](docs/SANDBOX_PLAN.md).
 - **Deterministic gates**: the engine overrides any supervisor ACCEPT, or project completion, when criteria fail, a security violation exists, or the independent review is missing or has high/critical issues. Decisions are persisted and then applied idempotently. Merges use the exact validated commit. A repository lease (`.orch/run.lock`) allows one orchestrator process per repo.
 
 ## Demo scenario (`examples/scenario_pricestats.json`)
@@ -210,7 +231,7 @@ Codex audits the orchestrator read-only (`py examples/independent_audit.py codex
 
 ## Tests
 
-`py -m pytest -q` runs 102 tests (1 skipped on Windows without symlink permission) with no network and no CLIs. They cover:
+`py -m pytest -q` runs 146 tests (1 skipped on Windows without symlink permission). Orchestration-logic tests use fake workers on the gated host backend; the security suites (`test_sandbox_security`, `test_acceptance_integrity`, `test_global_registry`, `test_release_e2e`) run hostile code in the REAL WSL sandbox and check its effects from outside. There is no network and no paid API; the CLIs. They cover:
 
 - the full correction loop
 - real concurrency

@@ -18,7 +18,6 @@ from typing import Iterator
 from .config import SecurityConfig
 from .models import AcceptanceCriterion, CriterionResult, ReviewReport, SecurityFinding, ValidationResult
 from .security import build_worker_env, command_allowed, ensure_within, resolve_command, sanitize_output
-from .workers.base import run_process
 from .worktree import safe_join, safe_relpath
 
 HIDDEN_CRITERION = "hidden-acceptance"
@@ -101,33 +100,64 @@ def hidden_files_present(root: Path, files: dict[str, str]) -> Iterator[None]:
 
 
 class Validator:
+    """Runs acceptance criteria through an Executor.
+
+    * Ordinary command criteria (e.g. the submission's own pytest suite) run inside a disposable sandbox built
+      from the exact commit. Their results are produced BY submission code, so they are recorded as untrusted
+      evidence (CriterionResult.trusted = False) whatever the backend.
+    * Hidden acceptance runs as two processes: the submission's RPC server and the trusted harness holding the
+      supervisor's tests. Only the harness's verdict, relayed by the orchestrator's broker, decides the result. It
+      is trusted only when the executor provides strong isolation (WSL sandbox), never on the host backend.
+    """
+
     def __init__(self, sec: SecurityConfig, approve_unlisted=None, timeout_s: float = 600,
-                 scratch_dir: Path | None = None, proc_dir: Path | None = None):
+                 scratch_dir: Path | None = None, proc_dir: Path | None = None, executor=None, limits=None,
+                 broker_limits=None):
         self.sec = sec
-        # Validation children get durable process records (reaped on resume) and, on Windows, must be inside
-        # the kill-on-close job: if containment cannot be established the run fails closed.
         self.proc_dir = Path(proc_dir) if proc_dir else None
         self.approve_unlisted = approve_unlisted  # callable(cmd) -> bool
         self.timeout_s = timeout_s
         self.scratch_dir = Path(scratch_dir) if scratch_dir else Path(tempfile.gettempdir()) / "orch-validate"
+        from .sandbox.backend import BrokerLimits, HostExecutor, Limits
+        self.executor = executor or HostExecutor(sec, self.scratch_dir)
+        self.limits = limits or Limits(wall_s=timeout_s)
+        self.broker_limits = broker_limits or BrokerLimits(wall_s=timeout_s)
 
-    def _proc_kwargs(self, label: str) -> dict:
-        kw: dict = {"require_containment": os.name == "nt"}
-        if self.proc_dir is not None:
-            kw.update(proc_record=self.proc_dir / f"{uuid.uuid4().hex}.json", label=label)
-        return kw
+    def _bundle_dir(self) -> Path:
+        d = self.scratch_dir / "bundles"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
 
     async def run_command(self, cmd: list[str], cwd: Path) -> ValidationResult:
+        from .sandbox.backend import SandboxUnavailable, tar_from_git
         if not command_allowed(cmd, self.sec.command_allowlist):
             if not (self.approve_unlisted and self.approve_unlisted(cmd)):
                 return ValidationResult(command=cmd, exit_code=None, passed=False,
                                         skipped_reason="command not in allowlist and not approved")
-        argv = resolve_command(cmd)
-        env = build_worker_env(self.sec)
-        res = await run_process(argv, cwd=str(cwd), env=env, timeout_s=self.timeout_s, **self._proc_kwargs("validate"))
-        out = sanitize_output(res.stdout + "\n" + res.stderr, 20_000)
-        return ValidationResult(command=cmd, exit_code=res.returncode, passed=res.returncode == 0 and not res.timed_out,
-                                output_tail=out[-6000:], duration_s=res.duration_s)
+        argv = [self.executor.python() if part == "{python}" else part for part in cmd]
+        tar = tar_from_git(Path(cwd), self._bundle_dir() / f"{uuid.uuid4().hex}.tar")
+        try:
+            r = await self.executor.run([(tar, ".")], argv, self.limits, label="validate")
+        finally:
+            tar.unlink(missing_ok=True)
+        if r.error:
+            raise SandboxUnavailable(f"validation backend {self.executor.name} failed: {r.error}")
+        if not r.cleanup_ok:
+            from .workers.base import CLEANUP_FAILED
+            raise SandboxUnavailable(f"{CLEANUP_FAILED}: sandbox teardown not verified")
+        notes = []
+        if r.timed_out:
+            notes.append("[TIME LIMIT EXCEEDED]")
+        if r.oom:
+            notes.append("[MEMORY LIMIT EXCEEDED]")
+        if r.output_limit_exceeded:
+            notes.append("[OUTPUT LIMIT EXCEEDED - process terminated]")
+        if r.stdout_truncated or r.stderr_truncated:
+            notes.append("[output truncated]")
+        out = sanitize_output(" ".join(notes) + "\n" + r.stdout + "\n" + r.stderr, 20_000)
+        passed = r.exit_code == 0 and not (r.timed_out or r.oom or r.output_limit_exceeded)
+        return ValidationResult(command=cmd, exit_code=r.exit_code, passed=passed,
+                                output_tail=out[-6000:], duration_s=r.duration_s)
 
     async def evaluate(
         self,
@@ -139,9 +169,9 @@ class Validator:
         validation_cache: dict[str, ValidationResult] | None = None,
     ) -> tuple[list[CriterionResult], list[ValidationResult]]:
         """Evaluate supervisor criteria on a checkout WITHOUT hidden files. Hidden acceptance tests are run
-        separately by `verify_hidden` in a fresh checkout, so submission code executed here cannot reach them."""
+        separately by `verify_hidden`, in a process the submission never shares."""
         if hidden:
-            raise ValueError("hidden files must be verified with verify_hidden() in a fresh checkout")
+            raise ValueError("hidden files must be verified with verify_hidden(), never alongside the submission")
         results: list[CriterionResult] = []
         runs: list[ValidationResult] = []
         cache = validation_cache if validation_cache is not None else {}
@@ -156,80 +186,89 @@ class Validator:
                     runs.append(cache[key])
                 v = cache[key]
                 detail = v.skipped_reason or f"exit={v.exit_code}\n{v.output_tail[-1500:]}"
-                results.append(CriterionResult(criterion_id=c.id, passed=v.passed, detail=detail))
+                results.append(CriterionResult(criterion_id=c.id, passed=v.passed, detail=detail, trusted=False,
+                                               evidence=f"submission-produced ({self.executor.name})"))
             elif c.check == "files_exist":
                 missing = [p for p in c.paths if not ensure_within(cwd, p).exists()]
                 results.append(CriterionResult(criterion_id=c.id, passed=not missing,
-                                               detail=f"missing: {missing}" if missing else "all present"))
+                                               detail=f"missing: {missing}" if missing else "all present",
+                                               trusted=True, evidence="orchestrator file check"))
             elif c.check == "review_approved":
                 ok = review is not None and review.approved and not review.blocking_issues(include_medium=False)
                 results.append(CriterionResult(criterion_id=c.id, passed=ok,
-                                               detail="approved" if ok else "independent review did not approve"))
+                                               detail="approved" if ok else "independent review did not approve",
+                                               evidence="independent reviewer"))
             elif c.check == "no_security_findings":
                 bad = [s for s in security if s.severity == "violation"]
                 results.append(CriterionResult(criterion_id=c.id, passed=not bad,
-                                               detail="; ".join(s.detail for s in bad) or "none"))
+                                               detail="; ".join(s.detail for s in bad) or "none", trusted=True,
+                                               evidence="orchestrator security checks"))
         return results, runs
 
     async def verify_hidden(self, cwd: Path, hidden: dict[str, str]) -> CriterionResult:
-        """Run ONLY the supervisor's hidden tests under an orchestrator-controlled harness and prove, by name,
-        that every one of them executed and passed.
-
-        Hardening against a submission that tries to neuter acceptance: `python -I` (cwd, PYTHONPATH and user
-        site are not on sys.path when pytest is imported), `--noconftest` (submission conftest.py files are not
-        loaded), `-c <orchestrator ini>` (submission pytest.ini/pyproject/setup.cfg are ignored) and a junit
-        report written outside the checkout. Residual risk: the submission's own modules still execute when the
-        tests import them (see docs/AUDIT.md, open finding on host-side validation)."""
+        """Run the supervisor's hidden tests in the trusted harness against the submission's RPC server and
+        check, by name, that every expected test produced a passing verdict."""
+        from .sandbox.backend import (SandboxUnavailable, broker, harness_files, server_files, tar_from_files,
+                                      tar_from_git, top_level_packages)
         expected = expected_hidden_tests(hidden)
         if not expected:
             return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False, detail="hidden files define no tests")
-        with hidden_files_present(cwd, hidden):
-            want = {r: hashlib.sha256(c.encode("utf-8")).hexdigest() for r, c in hidden.items()}
-
-            def drift() -> list[str]:
-                bad = []
-                for r, h in want.items():
-                    p = safe_join(cwd, r)
-                    if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != h:
-                        bad.append(r)
-                return bad
-
-            # Fresh checkout: verify the injected files are byte-identical to the supervisor's originals
-            # immediately before AND after the run (a rewrite during the run invalidates the result).
-            before = drift()
-            if before:
-                return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False,
-                                       detail=f"hidden files differ from the supervisor's originals: {before}")
-            result = await self._run_hidden(cwd, hidden, expected)
-            after = drift()
-            if after:
-                return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False,
-                                       detail=f"hidden files were modified during the run: {after}")
-            return result
-
-    async def _run_hidden(self, cwd: Path, hidden: dict[str, str], expected: set[tuple[str, str]]) -> CriterionResult:
-        self.scratch_dir.mkdir(parents=True, exist_ok=True)
-        run_id = uuid.uuid4().hex[:10]
-        ini = self.scratch_dir / f"{run_id}.ini"
-        xml = self.scratch_dir / f"{run_id}.xml"
-        # Forward slashes: pytest's ini parser drops backslashes in Windows paths.
-        ini.write_text(f"[pytest]\npythonpath = {Path(cwd).resolve().as_posix()}\n", encoding="utf-8")
-        tests = [safe_relpath(r) for r in hidden if is_test_file(r)]
-        argv = [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--noconftest",
-                "-c", str(ini), "--rootdir", str(cwd), f"--junitxml={xml}", *tests]
+        for rel in hidden:
+            safe_relpath(rel)
+        packages = top_level_packages(Path(cwd))
+        bdir = self._bundle_dir()
+        sub_tar = tar_from_git(Path(cwd), bdir / f"{uuid.uuid4().hex}-sub.tar")
+        srv_tar = tar_from_files(server_files(), bdir / f"{uuid.uuid4().hex}-srv.tar")
+        har_tar = tar_from_files(harness_files(hidden, packages), bdir / f"{uuid.uuid4().hex}-har.tar")
+        server = harness = None
         try:
-            res = await run_process(argv, cwd=str(cwd), env=build_worker_env(self.sec), timeout_s=self.timeout_s,
-                                    **self._proc_kwargs("hidden-acceptance"))
-            if not xml.exists():
-                return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False,
-                                       detail=f"no junit report (exit {res.returncode}): {res.stdout[-800:]}")
-            got = junit_outcomes(xml.read_text(encoding="utf-8"), {s for s, _ in expected})
+            max_line = self.broker_limits.max_line_bytes
+            server, sh = await self.executor.spawn([(sub_tar, "."), (srv_tar, ".")],
+                                                   ["python3", "_orch/rpc_server.py", ",".join(packages)],
+                                                   self.limits, label="acceptance-submission", max_line=max_line)
+            harness, hh = await self.executor.spawn([(har_tar, ".")],
+                                                    ["python3", "_orch/harness.py", "_orch/manifest.json"],
+                                                    self.limits, label="acceptance-harness", max_line=max_line)
+            verdict, diag = await broker(harness, server, self.broker_limits)
+            hres = await self.executor.finish(harness, hh)
+            harness = None
+            sres = await self.executor.finish(server, sh)
+            server = None
         finally:
-            ini.unlink(missing_ok=True)
-            xml.unlink(missing_ok=True)
+            for ep, h in ((harness, locals().get("hh")), (server, locals().get("sh"))):
+                if ep is not None:
+                    await self.executor.finish(ep, h)
+            for t in (sub_tar, srv_tar, har_tar):
+                t.unlink(missing_ok=True)
+        if not (hres.cleanup_ok and sres.cleanup_ok):
+            from .workers.base import CLEANUP_FAILED
+            raise SandboxUnavailable(f"{CLEANUP_FAILED}: acceptance sandbox teardown not verified")
+        trusted = bool(self.executor.strong_isolation)
+        evidence = f"trusted harness verdict ({self.executor.name})" if trusted else \
+            f"harness verdict on UNISOLATED backend ({self.executor.name}) - not trusted"
+        if verdict is None:
+            return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False, trusted=trusted, evidence=evidence,
+                                   detail=f"no verdict from the trusted harness: {diag}\n{hres.stderr[-800:]}")
+        got: dict[tuple[str, str], str] = {}
+        details: dict[tuple[str, str], str] = {}
+        for r in verdict:
+            if not isinstance(r, dict):
+                continue
+            key = (str(r.get("module")), str(r.get("name")))
+            outcome = str(r.get("outcome"))
+            if got.get(key, "passed") == "passed":  # any failing case of a parametrised test wins
+                got[key] = outcome
+                if outcome != "passed":
+                    details[key] = str(r.get("detail", ""))[:600]
+        module_errors = [f"{k[0]}: {details.get(k, '')}" for k, v in got.items() if k[1] == "<module>"]
         missing = sorted(f"{s}::{n}" for s, n in expected if (s, n) not in got)
-        bad = sorted(f"{s}::{n}={o}" for (s, n), o in got.items() if (s, n) in expected and o != "passed")
-        ok = not missing and not bad and res.returncode == 0
-        detail = (f"{len(expected)} hidden tests verified by name" if ok else
-                  f"exit={res.returncode} missing={missing[:20]} not_passed={bad[:20]}\n{res.stdout[-1200:]}")
-        return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=ok, detail=detail)
+        bad = sorted(f"{s}::{n}={got[(s, n)]}" for s, n in expected if (s, n) in got and got[(s, n)] != "passed")
+        ok = not missing and not bad and not module_errors and hres.exit_code == 0
+        if ok:
+            detail = f"{len(expected)} hidden tests passed in the trusted harness"
+        else:
+            msgs = "\n".join(f"- {k[0]}::{k[1]}: {v}" for k, v in list(details.items())[:10])
+            detail = (f"missing={missing[:20]} not_passed={bad[:20]} module_errors={module_errors[:5]} "
+                      f"harness_exit={hres.exit_code}\n{msgs}")
+        return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=ok, detail=detail, trusted=trusted,
+                               evidence=evidence)

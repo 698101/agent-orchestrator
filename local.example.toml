@@ -9,3 +9,8 @@ executable = "/home/boss1000/.local/bin/codex"
 # codex_home = "/home/boss1000/.codex"
 # mount_root = "/mnt/"
 # linux_path = ["/usr/local/bin", "/usr/bin", "/bin"]
+
+[sandbox]                  # isolated validation (see docs/SANDBOX_PLAN.md)
+backend = "wsl-sandbox"
+distro = "Ubuntu"
+user = "boss1000"

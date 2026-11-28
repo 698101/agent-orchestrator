@@ -174,6 +174,10 @@ class ReviewReport(StrictModel):
     # Set False only by the engine when no schema-valid review could be obtained. (A worker supplying this
     # field can only make its own review count as invalid.)
     valid: bool = True
+    # Engine-set binding (worker-supplied values are overwritten): which commit / reviewer / review config.
+    reviewed_sha: str = ""
+    reviewer: str = ""
+    config_hash: str = ""
 
     def blocking_issues(self, include_medium: bool = True) -> list[ReviewIssue]:
         levels = {"high", "critical"} | ({"medium"} if include_medium else set())
@@ -184,6 +188,10 @@ class CriterionResult(StrictModel):
     criterion_id: str
     passed: bool
     detail: str = ""
+    # True only for evidence the orchestrator produced itself or obtained from the isolated trusted harness;
+    # anything computed by submission code (its own test suite, exit codes) is False.
+    trusted: bool = False
+    evidence: str = ""
 
 
 class SecurityFinding(StrictModel):

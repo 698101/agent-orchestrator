@@ -13,4 +13,4 @@ live-supervisor = ["anthropic"]  # only needed once the Fable supervisor is fund
 orch = "orchestrator.cli:main"
 
 [tool.setuptools]
-packages = ["orchestrator", "orchestrator.workers", "orchestrator.supervisor"]
+packages = ["orchestrator", "orchestrator.workers", "orchestrator.supervisor", "orchestrator.sandbox"]

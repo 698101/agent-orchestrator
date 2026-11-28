@@ -19,12 +19,25 @@ class ClaudeCodeWorker(Worker):
     def __init__(self, cfg: ClaudeWorkerConfig, sec: SecurityConfig):
         self.cfg = cfg
         self.sec = sec
+        if cfg.test_runner == "sandbox":
+            from ..sandbox.worker_test import command_prefix
+            self.test_hint = command_prefix() + "   (runs pytest inside the isolated sandbox; add pytest args)"
+        elif cfg.test_runner == "none":
+            self.test_hint = "(test execution disabled; the orchestrator validates your change)"
 
     def _exe(self) -> str:
         exe = shutil.which(self.cfg.executable)
         if not exe:
             raise WorkerUnavailable(f"claude executable {self.cfg.executable!r} not found on PATH")
         return exe
+
+    def _allowed_bash(self) -> list[str]:
+        if self.cfg.test_runner == "sandbox":
+            from ..sandbox.worker_test import command_prefix
+            return [f"Bash({command_prefix()}:*)"]  # the ONLY shell command Claude may run
+        if self.cfg.test_runner == "host":
+            return list(self.cfg.allowed_bash)
+        return []
 
     def build_argv(self, req: WorkerRequest) -> list[str]:
         argv = [
@@ -40,8 +53,9 @@ class ClaudeCodeWorker(Worker):
         else:
             # acceptEdits: file edits allowed only inside cwd; Bash limited to the allowlist.
             argv += ["--tools", self.cfg.implement_tools, "--permission-mode", "acceptEdits"]
-            if self.cfg.allowed_bash:
-                argv += ["--allowedTools", ",".join(self.cfg.allowed_bash)]
+            allowed = self._allowed_bash()
+            if allowed:
+                argv += ["--allowedTools", ",".join(allowed)]
         argv += ["--disallowedTools", "WebFetch,WebSearch"]
         if req.output_schema:
             argv += ["--json-schema", json.dumps(req.output_schema)]
@@ -73,12 +87,12 @@ class ClaudeCodeWorker(Worker):
     async def run(self, req: WorkerRequest) -> WorkerResult:
         argv = self.build_argv(req)
         env = build_worker_env(self.sec)
-        extra: dict = {}
+        extra: dict = {"stdout_limit": self.sec.worker_stdout_bytes, "stderr_limit": self.sec.worker_stderr_bytes}
         if req.proc_dir:
             import uuid
             from pathlib import Path
-            extra = {"proc_record": Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", "label": f"claude {req.task_id}",
-                     "require_containment": os.name == "nt"}
+            extra.update({"proc_record": Path(req.proc_dir) / f"{uuid.uuid4().hex}.json",
+                          "label": f"claude {req.task_id}", "require_containment": os.name == "nt"})
         proc = await run_process(argv, cwd=req.workdir, env=env, stdin_text=req.prompt,
                                  timeout_s=req.timeout_s, log_path=req.log_path, **extra)
         combined = proc.stdout + "\n" + proc.stderr
