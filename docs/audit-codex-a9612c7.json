@@ -1,0 +1,86 @@
+{
+  "commit": "a9612c7",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "Found exploitable security gaps, recovery defects, and concurrency races. Read README.md and the code under orchestrator/ and tests/ without modifying files. Runtime verification was blocked by missing pydantic; findings are based on code inspection.",
+  "issues": [
+    {
+      "severity": "critical",
+      "file": "orchestrator/worktree.py",
+      "description": "WorktreeManager.restore_paths deletes unchecked paths supplied through supervisor hidden_files/project_hidden_files. Orchestrator._run_attempt and _final_assessment call it before hidden_files_present performs containment checks. An absolute filename or '../' traversal makes git cat-file fail, then unlink/rmtree deletes the referenced host file or directory. A worker-created symlink in a parent directory also permits escape.",
+      "suggestion": "Validate all hidden-file paths before any filesystem operation, reject protected targets and traversal, and enforce resolved containment inside restore_paths."
+    },
+    {
+      "severity": "critical",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.run_command executes worker-controlled Python on the host with the user's filesystem and network permissions. A conftest.py, imported implementation, or local pytest.py can modify orchestrator code/config, alter the SQLite budget and approvals, read stored credentials, or make network/API requests. Environment scrubbing does not isolate filesystem access. This is an acknowledged but still exploitable limitation.",
+      "suggestion": "Run validation in an OS sandbox with no credentials or network, no writable host control mounts, and a disposable checkout of the exact commit."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.evaluate injects hidden tests into the same writable tree and Python process controlled by the submission. A conftest.py can rewrite the tests, deselect them, or force a successful exit. Acceptance uses only the command exit code, so hidden tests can be bypassed even after host filesystem isolation is added.",
+      "suggestion": "Keep the acceptance harness outside submission control, disable submission-provided pytest plugins/configuration for acceptance runs, and verify expected tests actually execute."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/lease.py",
+      "description": "RepoLease.acquire treats an empty or malformed lock as a dead owner. Between one process's O_EXCL creation and json.dump, a second process can read the empty file, unlink it, and acquire its own lock. Both then run. Stale-lock removal has a similar check/unlink race, and release unconditionally removes whichever lock currently occupies the path.",
+      "suggestion": "Use an OS-held advisory lock or equivalent exclusive handle covering the entire run, rather than PID-file deletion as synchronization."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator.recover does not discover or terminate workers surviving an abrupt orchestrator crash. run_process creates independent POSIX sessions, and WSL workers can survive until their configured timeout. Once the parent PID dies, resume acquires the lease, resets the worktree, and starts another worker while the original can still write to it.",
+      "suggestion": "Persist process ownership before execution and terminate/reap surviving process groups before recovery; use Windows job objects or equivalent lifecycle containment."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._run_attempt records worker completion only after ledger writes, security checks, and git commit. A crash after the worker finishes but before the IMPLEMENTED checkpoint leaves STARTED. Resume discards completed uncommitted work and reruns the worker. A crash after commit also reruns the worker, while discard_uncommitted resets to current HEAD rather than the attempt's original base_sha.",
+      "suggestion": "Persist worker results immediately and add recoverable checkpoints for security checking and committing. Reconcile existing commits on resume instead of repeating completed worker execution."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator.promote neither acquires the repository lease nor requires a completed project. Its approval key is only project-id/promote, and WorktreeManager.promote merges the current shared integration branch rather than the project's recorded final SHA. An old approval can therefore promote changes from a later or concurrently running project that were never covered by that approval.",
+      "suggestion": "Require successful final assessment, acquire the repository lease, and bind both approval and merge to the recorded integration commit."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/worktree.py",
+      "description": "WorktreeManager.changed_files parses newline-delimited, Git-quoted filenames without decoding them. A committed protected path containing non-ASCII characters, such as .github/workflows/\u00e9.yml with default core.quotePath, is returned with surrounding quotes. protected_changes then misses the protected prefix. The same parsing mishandles embedded newlines and rename-like filenames.",
+      "suggestion": "Use Git's NUL-delimited output for status and diff, parse rename records explicitly, and check the exact decoded paths."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._review returns a non-null, low-severity report after two invalid reviewer responses. _enforce_invariants does not require review.approved, and MockSupervisor.assess_task accepts a disapproved report without high/critical issues. Tasks without an explicit review_approved criterion can therefore be accepted when no valid independent review occurred. _review also accepts structured results without checking res.ok.",
+      "suggestion": "Require a successful worker run and a valid approving independent review as unconditional acceptance invariants."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._schedule persists corrective rounds with separate set_round and add_task calls. A crash partway through adding decision.new_tasks leaves only a subset; resume never reapplies the saved project decision. It can execute incomplete correction work or advance to another assessment with missing tasks. Unlike initial planning, this transition is not transactional.",
+      "suggestion": "Persist the project decision, round, and complete new-task batch atomically, with an idempotent recovery marker."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/budget.py",
+      "description": "BudgetManager.check_before reserves money and tokens but not supervisor call count. With one call remaining, multiple concurrent assess_task requests can all pass count_ledger before any returns, exceeding max_supervisor_calls. All reservations are also memory-only, so a crash after a paid request is sent but before recording its response loses that expenditure from subsequent budget checks.",
+      "suggestion": "Persist call-count and spend reservations before dispatch; retain conservative accounting for requests whose completion is unknown after a crash."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/base.py",
+      "description": "run_process buffers all stdout and stderr through communicate before sanitize_output applies any size limit. Worker-controlled test output or CLI output can exhaust orchestrator memory, causing a crash and lost checkpoints despite the advertised output cap.",
+      "suggestion": "Drain output incrementally into bounded buffers and enforce a total-output limit while the process runs."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/wsl.py",
+      "description": "to_linux_path accepts drive-relative Windows paths because _DRIVE makes the slash optional. For example, C:relative becomes /mnt/c/relative, although Windows resolves it relative to the current directory on drive C. This contradicts the claimed rejection of relative paths and can direct adapter operations at a different location.",
+      "suggestion": "Require a drive followed by an absolute root separator, and add tests for C:relative and bare C:."
+    }
+  ]
+}

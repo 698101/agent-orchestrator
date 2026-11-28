@@ -25,3 +25,27 @@ untrusted test code on the host need an OS-level sandbox, so they are documented
 | 12 | medium | Hidden-file backups lived in memory only, so a crash left injected tests behind and they could become the "backup". | **Fixed.** Before injecting, hidden paths are restored to the committed state (stale untracked copies are deleted), both in task worktrees and on integration. |
 | 13 | medium | CLI `pause`, `status`, `approvals`, `approve`, `deny` and `budget` hard-coded `.orch/state.db`. | **Fixed.** A shared `_store(args)` resolves `--config` and `state_dir`. Test: `test_cli_honours_custom_state_dir`. |
 | 14 | medium | With no WSL user configured, HOME fell back to `/root`. | **Fixed.** The user and home are probed (`id -un`, `$HOME`) when not configured, and an unknown identity is an error, not a guess. Test: `test_wsl_identity_is_probed_not_guessed`. |
+
+## Re-audit of `a9612c7` (after fixes)
+
+Same auditor, prompt and method. Raw report: [`audit-codex-a9612c7.json`](audit-codex-a9612c7.json).
+**Verdict: not approved.** 2 critical, 6 high and 5 medium findings. Status: **recorded, not yet fixed.**
+
+- **Regression introduced by fix #12 (critical):** `WorktreeManager.restore_paths` now runs on
+  `hidden_files` paths *before* `hidden_files_present` checks containment. A supervisor-supplied absolute or `../`
+  path could make it delete a host file. The current MockSupervisor's paths are fixed and safe, but this must be
+  fixed before any LLM supervisor goes live.
+- **Still open (previously #1 and #2):** validation runs on the host, and the hidden tests run in the submission's
+  pytest process.
+- **Weakness in fix #8:** the PID-file lease has a race between creation and write, and on stale-lock removal. It
+  should use an OS-held lock.
+- **New:**
+  - Worker processes can survive an orchestrator crash.
+  - Worker completion isn't checkpointed before commit, so a crash re-runs the worker.
+  - `promote` isn't bound to a completed project's final SHA and doesn't take the lease.
+  - Git paths are parsed without NUL delimiters, so quoted or non-ASCII names can evade protected-path checks.
+  - A review that failed to complete isn't a hard acceptance gate.
+  - Corrective-round task insertion isn't atomic.
+  - Supervisor call-count reservations exist only in memory.
+  - Worker output is buffered without a limit.
+  - `C:relative` drive-relative paths are accepted.
