@@ -68,17 +68,17 @@ finishing with the remaining tasks failed.
 
 Same auditor, prompt and method (211 s, worktree unchanged). Raw report: [`audit-codex-b265e86.json`](audit-codex-b265e86.json).
 **Verdict: not approved.** 4 high and 5 medium findings. Codex reports confirming three of them with read-only probes.
-Status: **recorded, not yet fixed.** None of the round-3 fixes was reported as broken, but one of them introduced a new
-defect (F9).
+None of the round-3 fixes was reported as broken, but one of them introduced a new defect (F9). F3–F9 are fixed
+(tests in `tests/test_audit4_fixes.py`). F1/F2 are left for the sandbox milestone.
 
 | # | Sev | Finding | Notes |
 |---|-----|---------|-------|
-| F1 | high | Validation executes submission code on the host (previously T1/R2/#1, now rated high). | Needs an OS sandbox. |
-| F2 | high | The hidden-acceptance JUnit report is written by the same process that imports submission code, so an imported module can forge passing entries and `os._exit(0)`. | Same root cause as F1: in-process results can't be trusted. Needs an out-of-process trusted harness. |
-| F3 | high | `run_process` deletes its record when the direct child exits, even if descendants that detached their streams keep running. The shared Windows job only kills them when the orchestrator exits. | Codex reports confirming a surviving descendant. Needs a per-run job (or process group) terminated before returning. |
-| F4 | high | `resume` continues after `reap_orphans` reports KILL FAILED. The WSL `on_kill` result is ignored, and the record is deleted after a failed cancel or timeout cleanup. | Recovery has to stop when termination can't be confirmed. |
-| F5 | medium | Corrective-round tasks aren't inserted atomically (open since R10/T8). | |
-| F6 | medium | Protected files are restored before the approval is requested or the violation recorded, so with `ask` the violation disappears on resume. | Codex reports confirming it. |
-| F7 | medium | Supervisor-call slots aren't reserved (open since R11/T9). | Codex reports confirming it. |
-| F8 | medium | `max_attempts` isn't enforced by the engine, so a supervisor can REVISE forever (bounded only by `max_worker_runs`). | |
-| F9 | medium | **Regression from T4:** the mock supervisor's corrective task copies the failed criterion id, which can be the reserved `hidden-acceptance`, so the engine rejects the repair task. | Breaks the project-level corrective path when only the hidden tests fail. |
+| F1 | high | Validation executes submission code on the host (previously T1/R2/#1, now rated high). | **Open.** Sandbox milestone. |
+| F2 | high | The hidden-acceptance JUnit report is written by the same process that imports submission code, so it can be forged. | **Open.** Sandbox milestone (needs an out-of-process trusted harness). |
+| F3 | high | Descendants that detached their streams outlived the run, and the shared job only closed at orchestrator exit. | **Fixed.** Each run gets its own kill-on-close Job Object, terminated on every exit path (normal, timeout, cancel). `ProcResult.orphans_killed` reports how many it killed. POSIX kills the original process group. For WSL, the verified group kill also runs after a normal exit. Verified live: a detached grandchild is dead when `run_process` returns. Test: `test_detached_descendant_is_killed_when_run_ends`. |
+| F4 | high | `resume` continued after a failed kill, `on_kill` results were ignored, and records were deleted after failed cleanup. | **Fixed.** Cleanup returns success or failure. If termination isn't confirmed, `run_process` keeps the process record (and the WSL pid file) and raises `WorkerUnavailable` ("CLEANUP FAILED"). `resume` stops with `worker_unavailable` **before** pruning, resetting or starting anything if any recorded process couldn't be killed. Tests: `test_failed_cleanup_keeps_record_and_raises`, `test_resume_stops_when_orphan_kill_fails`. |
+| F5 | medium | Corrective rounds weren't inserted atomically. | **Fixed.** The whole batch is validated first, then `add_round_tasks` writes the round and all tasks in one transaction. Test: `test_round_and_tasks_written_atomically`. |
+| F6 | medium | Protected files were restored before the approval or violation was recorded. | **Fixed.** Approval is requested **before** restoring, so with `ask` the change stays on disk until a human decides. A denied violation is persisted to the attempt evidence before the files are reverted, and findings already recorded are kept when the phase resumes. Test: `test_protected_path_ask_keeps_change_until_decided`. |
+| F7 | medium | Supervisor-call slots weren't reserved. | **Fixed.** In-flight calls count toward `max_supervisor_calls`. Test: `test_concurrent_supervisor_calls_cannot_exceed_call_limit`. |
+| F8 | medium | `max_attempts` wasn't enforced by the engine. | **Fixed.** A REVISE at or beyond the limit becomes FAIL, and no attempt beyond the limit is ever started. Test: `test_supervisor_cannot_revise_past_max_attempts`. |
+| F9 | medium | Regression from T4: the mock repair task copied the reserved `hidden-acceptance` id. | **Fixed.** The repair task uses its own ids (`project-suite`, `review`) and carries the project's hidden files, so hidden acceptance is re-checked by the orchestrator. Test: `test_hidden_only_project_failure_runs_repair_task`. |

@@ -166,6 +166,18 @@ class StateStore:
             self.conn.execute("ROLLBACK")
             raise
 
+    def add_round_tasks(self, pid: str, round_no: int, tasks: list[TaskSpec]) -> None:
+        """Advance the project round and insert its corrective tasks atomically."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for t in tasks:
+                self.add_task(pid, t)
+            self.set_round(pid, round_no)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
     def get_plan(self, pid: str) -> Plan | None:
         row = self.get_project(pid)
         return Plan.model_validate_json(row["plan_json"]) if row and row["plan_json"] else None

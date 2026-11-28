@@ -184,7 +184,7 @@ def test_validation_processes_are_recorded_and_contained(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name != "nt", reason="job-object containment is Windows-only")
 def test_fail_closed_when_containment_unavailable(monkeypatch):
-    monkeypatch.setattr(basemod, "_contain", lambda pid: False)
+    monkeypatch.setattr(basemod, "_new_job", lambda: None)  # no per-run job can be created
     with pytest.raises(WorkerUnavailable):
         run(run_process([sys.executable, "-c", "import time; time.sleep(30)"], cwd=".", env=dict(os.environ),
                         require_containment=True))

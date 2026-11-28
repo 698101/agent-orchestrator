@@ -128,10 +128,12 @@ class MockSupervisor(Supervisor):
                 title="Fix project-level acceptance failures",
                 instructions="Project-level acceptance checks failed after integration:\n"
                              + "\n".join(f"- {c.criterion_id}: {c.detail[-1500:]}" for c in failed),
-                acceptance=[AcceptanceCriterion(id=c.criterion_id, description=f"project criterion {c.criterion_id}",
-                                                check="command", command=["{python}", "-m", "pytest", "-q"])
-                            for c in failed[:1]] + [AcceptanceCriterion(id="review", description="review approves",
-                                                                        check="review_approved")],
+                # Own, non-reserved criterion ids: `hidden-acceptance` belongs to the orchestrator. Hidden
+                # acceptance is re-checked by carrying the project's hidden files into the repair task.
+                acceptance=[AcceptanceCriterion(id="project-suite", description="project test suite passes",
+                                                check="command", command=["{python}", "-m", "pytest", "-q"]),
+                            AcceptanceCriterion(id="review", description="review approves", check="review_approved")],
+                hidden_files=dict(self.scenario.project_hidden_files) if self.scenario else {},
             ))
         return ProjectDecision(complete=False, rationale=f"unmet: {unmet}", unmet=unmet, new_tasks=new_tasks)
 

@@ -74,7 +74,7 @@ def stub(monkeypatch):
     calls = []
 
     def install(results):
-        async def fake_run(argv, *, cwd, env, stdin_text=None, timeout_s=0, log_path=None, on_kill=None):
+        async def fake_run(argv, *, cwd, env, stdin_text=None, timeout_s=0, log_path=None, on_kill=None, **_):
             calls.append({"argv": argv, "env": env, "stdin": stdin_text, "on_kill": on_kill, "timeout": timeout_s})
             r = results.pop(0)
             return r(argv) if callable(r) else r

@@ -33,6 +33,7 @@ class ProcResult:
     stderr: str
     duration_s: float
     timed_out: bool
+    orphans_killed: int = 0
 
 
 def _kill_tree(pid: int) -> None:
@@ -47,20 +48,29 @@ def _kill_tree(pid: int) -> None:
 
 # ---------------------------------------------------------------- process containment
 #
-# Windows: every child is placed in one Job Object created with KILL_ON_JOB_CLOSE. If the orchestrator dies
-# (crash, kill, power-off of the console), the OS closes the job handle and terminates every worker tree.
-# Processes the job cannot reach (Linux processes behind wsl.exe; POSIX sessions) are recorded in durable
-# process records with a kill command; `reap_orphans` runs those commands during recovery.
+# Windows: each run gets its OWN Job Object (KILL_ON_JOB_CLOSE). When the direct child exits -- normally, on
+# timeout or on cancel -- the job is terminated, so descendants that detached their streams cannot outlive the
+# run; if the orchestrator itself dies, the OS closes the handle and kills the tree. POSIX: each run is its own
+# session/process group, killed by its original pgid after the child exits. Processes neither mechanism can
+# reach (Linux processes behind wsl.exe) are handled by a caller-supplied, *verified* cleanup command, and
+# durable process records let recovery retry cleanup after a crash.
 
-_JOB = None
-_JOB_FAILED = False
 
+class _Job:  # pragma: no cover - Windows only
+    _k32 = None
 
-def _windows_job():  # pragma: no cover - exercised on Windows only
-    global _JOB, _JOB_FAILED
-    if _JOB is not None or _JOB_FAILED:
-        return _JOB
-    try:
+    @classmethod
+    def _kernel32(cls):
+        if cls._k32 is None:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.OpenProcess.restype = wintypes.HANDLE
+            cls._k32 = k32
+        return cls._k32
+
+    def __init__(self) -> None:
         import ctypes
         from ctypes import wintypes
 
@@ -81,38 +91,74 @@ def _windows_job():  # pragma: no cover - exercised on Windows only
                         ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
                         ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
+        class ACCOUNTING(ctypes.Structure):
+            _fields_ = [("TotalUserTime", ctypes.c_longlong), ("TotalKernelTime", ctypes.c_longlong),
+                        ("ThisPeriodTotalUserTime", ctypes.c_longlong), ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                        ("TotalPageFaultCount", wintypes.DWORD), ("TotalProcesses", wintypes.DWORD),
+                        ("ActiveProcesses", wintypes.DWORD), ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+        self._ctypes, self._wt, self._ACCOUNTING = ctypes, wintypes, ACCOUNTING
+        k32 = self._kernel32()
+        h = k32.CreateJobObjectW(None, None)
+        if not h:
             raise OSError(ctypes.get_last_error())
+        self.handle = wintypes.HANDLE(h)
         info = EXTENDED()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not k32.SetInformationJobObject(wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)):
+        if not k32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(self.handle)
             raise OSError(ctypes.get_last_error())
-        _JOB = (k32, wintypes.HANDLE(job))
+
+    def assign(self, pid: int) -> bool:
+        k32, wt = self._kernel32(), self._wt
+        h = k32.OpenProcess(0x0100 | 0x0001, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        if not h:
+            return False
+        try:
+            return bool(k32.AssignProcessToJobObject(self.handle, wt.HANDLE(h)))
+        finally:
+            k32.CloseHandle(wt.HANDLE(h))
+
+    def active(self) -> int:
+        info = self._ACCOUNTING()
+        ok = self._kernel32().QueryInformationJobObject(self.handle, 1, self._ctypes.byref(info),
+                                                        self._ctypes.sizeof(info), None)
+        return int(info.ActiveProcesses) if ok else -1
+
+    def terminate_and_close(self) -> int:
+        """Kill everything still in the job; returns how many processes were still alive (-1 = unknown)."""
+        left = self.active()
+        k32 = self._kernel32()
+        k32.TerminateJobObject(self.handle, 1)
+        k32.CloseHandle(self.handle)
+        return left
+
+
+def _new_job():
+    if os.name != "nt":
+        return None
+    try:
+        return _Job()
     except Exception:
-        _JOB_FAILED = True
-    return _JOB
+        return None
 
 
 def _contain(pid: int) -> bool:
-    """Put a freshly started child into the kill-on-close job. Returns False if containment failed."""
-    if os.name != "nt":
-        return False
-    job = _windows_job()
+    """Back-compat probe used by tests: can a process be placed in a fresh kill-on-close job?"""
+    job = _new_job()
     if job is None:
         return False
-    k32, handle = job
-    from ctypes import wintypes
-    k32.OpenProcess.restype = wintypes.HANDLE
-    h = k32.OpenProcess(0x0100 | 0x0001, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
-    if not h:
-        return False
     try:
-        return bool(k32.AssignProcessToJobObject(handle, wintypes.HANDLE(h)))
+        return job.assign(pid)
     finally:
-        k32.CloseHandle(wintypes.HANDLE(h))
+        job._kernel32().CloseHandle(job.handle)  # pragma: no cover
+
+
+def _kill_group(pgid: int) -> None:  # pragma: no cover - posix
+    try:
+        os.killpg(pgid, 9)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _write_record(path: Path, data: dict) -> None:
@@ -152,6 +198,9 @@ async def reap_orphans(proc_dir: Path, env: dict[str, str]) -> list[str]:
     return done
 
 
+CLEANUP_FAILED = "CLEANUP FAILED"
+
+
 async def run_process(
     argv: list[str],
     *,
@@ -160,17 +209,24 @@ async def run_process(
     stdin_text: str | None = None,
     timeout_s: float = 900,
     log_path: str | None = None,
-    on_kill: Callable[[], Awaitable[None]] | None = None,
+    on_kill: Callable[[], Awaitable[bool | None]] | None = None,
     proc_record: Path | None = None,
     kill_argv: list[str] | None = None,
     label: str = "",
     require_containment: bool = False,
+    cleanup: Callable[[], Awaitable[bool]] | None = None,
 ) -> ProcResult:
-    """Run a child process without a shell; capture output; kill the whole tree on timeout/cancel."""
+    """Run a child process without a shell and capture its output.
+
+    On every exit path the whole process tree is terminated (per-run job / process group), and an optional
+    `cleanup` coroutine (e.g. verified WSL process-group kill) must report success. If termination cannot be
+    confirmed, the durable `proc_record` is KEPT for recovery and WorkerUnavailable is raised (or the
+    cancellation propagates), so no caller proceeds while an old process may still be running."""
     start = time.monotonic()
     kwargs: dict = {}
     if os.name != "nt":  # pragma: no cover
         kwargs["start_new_session"] = True
+    job = _new_job()
     proc = await asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
@@ -180,16 +236,34 @@ async def run_process(
         stderr=asyncio.subprocess.PIPE,
         **kwargs,
     )
-    contained = _contain(proc.pid)
+    contained = bool(job and job.assign(proc.pid))
     if require_containment and not contained:
         _kill_tree(proc.pid)
         await proc.communicate()
-        raise WorkerUnavailable("could not place child process in the kill-on-close job object; refusing to run "
+        if job:
+            job.terminate_and_close()
+        raise WorkerUnavailable("could not place child process in a kill-on-close job object; refusing to run "
                                 "uncontained (fail closed)")
     if proc_record is not None:
         _write_record(proc_record, {"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None,
                                     "contained": contained, "kill_argv": kill_argv, "label": label,
                                     "started": time.strftime("%Y-%m-%dT%H:%M:%S")})
+
+    async def finish() -> tuple[bool, int]:
+        """Terminate descendants and run the verified cleanup. Returns (confirmed, orphans_killed)."""
+        orphans = 0
+        if job is not None:
+            orphans = max(job.terminate_and_close(), 0)
+        elif os.name != "nt":  # pragma: no cover
+            _kill_group(proc.pid)
+        ok = True
+        if cleanup is not None:
+            try:
+                ok = bool(await cleanup())
+            except Exception:
+                ok = False
+        return ok, orphans
+
     timed_out = False
     try:
         out_b, err_b = await asyncio.wait_for(
@@ -205,9 +279,14 @@ async def run_process(
         if on_kill:
             await asyncio.shield(on_kill())
         _kill_tree(proc.pid)
-        if proc_record is not None:
+        confirmed, _ = await asyncio.shield(finish())
+        if proc_record is not None and confirmed:
             proc_record.unlink(missing_ok=True)
         raise
+    confirmed, orphans = await finish()
+    if not confirmed:
+        raise WorkerUnavailable(f"{CLEANUP_FAILED}: could not confirm that all processes of {label or argv[0]} "
+                                f"terminated; process record kept for recovery ({proc_record})")
     if proc_record is not None:
         proc_record.unlink(missing_ok=True)
     res = ProcResult(
@@ -216,12 +295,13 @@ async def run_process(
         err_b.decode("utf-8", errors="replace"),
         time.monotonic() - start,
         timed_out,
+        orphans,
     )
     if log_path:
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "w", encoding="utf-8") as fh:
             fh.write(f"$ {' '.join(argv)}\n# cwd={cwd} rc={res.returncode} timed_out={timed_out} "
-                     f"duration={res.duration_s:.1f}s\n")
+                     f"duration={res.duration_s:.1f}s orphans_killed={orphans}\n")
             if stdin_text:
                 fh.write("----- stdin -----\n" + stdin_text + "\n")
             fh.write("----- stdout -----\n" + res.stdout + "\n----- stderr -----\n" + res.stderr)

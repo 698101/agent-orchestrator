@@ -47,6 +47,7 @@ class BudgetManager:
         self.reserved_usd = 0.0
         self.reserved_tokens = 0
         self.inflight_runs = 0
+        self.reserved_calls = 0
 
     # ------------------------------------------------------------- pricing
 
@@ -84,7 +85,7 @@ class BudgetManager:
 
     def check_before(self, est: CostEstimate, source: str = "supervisor") -> None:
         s = self.spent()
-        calls = self.store.count_ledger(self.project_id, source) if self.project_id else 0
+        calls = (self.store.count_ledger(self.project_id, source) if self.project_id else 0) + self.reserved_calls
         if calls >= self.cfg.max_supervisor_calls:
             raise BudgetExceeded(f"supervisor call limit reached ({calls}/{self.cfg.max_supervisor_calls})")
         projected_usd = s["cost_usd"] + self.reserved_usd + est.usd
@@ -104,11 +105,13 @@ class BudgetManager:
             )
         self.reserved_usd += est.usd
         self.reserved_tokens += est.input_tokens + est.output_tokens
+        self.reserved_calls += 1
 
     def release(self, est: CostEstimate) -> None:
         """Drop a reservation once the request finished (its actual usage is in the ledger)."""
         self.reserved_usd = max(0.0, self.reserved_usd - est.usd)
         self.reserved_tokens = max(0, self.reserved_tokens - est.input_tokens - est.output_tokens)
+        self.reserved_calls = max(0, self.reserved_calls - 1)
 
     def record(self, source: str, model: str, usage: TokenUsage, *, billable: bool, simulated: bool,
                cost_usd: float | None = None, note: str = "") -> float:

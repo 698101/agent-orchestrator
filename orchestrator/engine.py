@@ -204,8 +204,16 @@ class Orchestrator:
             return
         try:
             self.recover(pid)
-            for msg in await reap_orphans(self.proc_dir, build_worker_env(self.cfg.security)):
+            reaped = await reap_orphans(self.proc_dir, build_worker_env(self.cfg.security))
+            for msg in reaped:
                 self.log(pid, "recovery", msg)
+            failed = [m for m in reaped if m.startswith("KILL FAILED")]
+            if failed:
+                # Never reset, validate or start a replacement while an old worker may still be writing.
+                self.store.set_project_status(pid, ProjectStatus.WORKER_UNAVAILABLE,
+                                              f"recovery stopped: previous worker processes not confirmed dead: {failed}")
+                self.log(pid, "recovery_blocked", "stop the listed processes (or fix the kill command), then resume")
+                return
             pruned = self.wt.prune_scratch(self.scratch_dir)
             if pruned:
                 self.log(pid, "recovery", f"removed {pruned} stale validation checkout(s)")
@@ -377,18 +385,22 @@ class Orchestrator:
                 return
             if decision.new_tasks:
                 rnd = self.store.get_project(pid)["round"] + 1
-                self.store.set_round(pid, rnd)
                 available = await self.available_workers()
                 existing_ids = {r["id"] for r in self.store.tasks(pid)}
-                for t in decision.new_tasks:
+                batch: list[TaskSpec] = []
+                for t in decision.new_tasks:  # validate the WHOLE batch before writing anything
                     self._check_task_id(t.id)
                     for rel in t.hidden_files:
-                        safe_relpath(rel)
+                        try:
+                            safe_relpath(rel)
+                        except PermissionError as exc:
+                            raise SupervisorError(f"unsafe hidden file path: {exc}") from None
                     self._check_criteria(t.id, t.acceptance)
-                    if t.id in existing_ids:
+                    if t.id in existing_ids or t.id in {b.id for b in batch}:
                         raise SupervisorError(f"supervisor re-used task id {t.id}")
-                    t = self._default_assign(t, available)
-                    self.store.add_task(pid, t)
+                    batch.append(self._default_assign(t, available))
+                self.store.add_round_tasks(pid, rnd, batch)  # round + all tasks in one transaction
+                for t in batch:
                     self.log(pid, "task_added", f"round {rnd}: {t.id} -> {t.assignee}")
                 continue
             self.store.set_project_status(pid, ProjectStatus.FAILED, decision.rationale)
@@ -430,6 +442,10 @@ class Orchestrator:
                 implementer, reviewer = existing["implementer"], existing["reviewer"]
                 self.log(pid, "attempt_resume", f"{tid} attempt {n} resuming from {resume_phase.value}")
             else:
+                if n >= spec.max_attempts:  # belt and braces: never start an attempt beyond the limit
+                    self.store.update_task(pid, tid, status=TaskStatus.FAILED)
+                    self.log(pid, "task_failed", f"{tid}: attempt limit {spec.max_attempts} reached")
+                    return
                 n += 1
                 implementer = row["implementer"] or spec.assignee
                 reviewer = row["reviewer"] or spec.reviewer
@@ -502,7 +518,9 @@ class Orchestrator:
                 ev = TaskEvidence.model_validate_json(arow0["evidence_json"])
                 self.log(pid, "attempt_resume", f"{tid} attempt {n}: worker already finished; checking and committing")
             # Idempotent: checks look at base..HEAD plus uncommitted changes; commit is a no-op if nothing is left.
-            ev.security = self._post_run_checks(pid, path, base_sha, f"implementer {implementer}")
+            prior = list(ev.security)
+            new = self._post_run_checks(pid, path, base_sha, f"implementer {implementer}", tid=tid, n=n, ev=ev)
+            ev.security = prior + [f for f in new if f not in prior]  # resume keeps findings recorded earlier
             head = self.wt.commit_all(path, f"[orch] {tid} attempt {n} by {implementer}") or self.wt.head(path)
             self.store.update_attempt(pid, tid, n, phase=AttemptPhase.IMPLEMENTED, head_sha=head, evidence=ev)
             self.log(pid, "implemented", f"{tid} attempt {n}: committed {head[:10]}")
@@ -561,6 +579,10 @@ class Orchestrator:
 
     def _enforce_invariants(self, ev: TaskEvidence, d: TaskDecision) -> TaskDecision:
         """Deterministic gates that no supervisor (mock or LLM) can override."""
+        if d.action == DecisionAction.REVISE and ev.attempt >= ev.task.max_attempts:
+            return TaskDecision(action=DecisionAction.FAIL,
+                                rationale=f"orchestrator invariant: attempt limit {ev.task.max_attempts} reached "
+                                          f"(supervisor asked to revise: {d.rationale})")
         if d.action != DecisionAction.ACCEPT:
             return d
         problems = []
@@ -635,7 +657,8 @@ class Orchestrator:
             async with self.wt.lock:
                 cm.__exit__(None, None, None)
 
-    def _post_run_checks(self, pid: str, path: Path, base_sha: str, who: str) -> list[SecurityFinding]:
+    def _post_run_checks(self, pid: str, path: Path, base_sha: str, who: str, *, tid: str | None = None,
+                         n: int | None = None, ev: TaskEvidence | None = None) -> list[SecurityFinding]:
         findings: list[SecurityFinding] = []
         tampered = self.integrity.verify()
         if tampered:
@@ -650,13 +673,20 @@ class Orchestrator:
             changed |= set(self.wt.changed_files(path, base_sha, head))
         bad = protected_changes(sorted(changed), self.cfg.security.protected_globs)
         if bad:
-            self.wt.restore_paths(path, bad, base_sha)
+            # Ask BEFORE touching anything: if the approval is pending, the change is still on disk when the
+            # human decides and when the run resumes.
             gate = self._gate(pid)
             allowed = gate.check("protected_path_change", f"{path}:{','.join(bad)}", f"{who} modified {bad}")
             if not allowed:
-                findings.append(SecurityFinding(kind="protected_path_change",
-                                                detail=f"{who} modified protected paths {bad}; changes reverted"))
-                self.log(pid, "security", findings[-1].detail)
+                f = SecurityFinding(kind="protected_path_change",
+                                    detail=f"{who} modified protected paths {bad}; changes reverted")
+                findings.append(f)
+                if ev is not None and tid is not None and n is not None:
+                    # Persist the violation BEFORE reverting, so a crash in between cannot erase it.
+                    ev.security = list(ev.security) + [f]
+                    self.store.update_attempt(pid, tid, n, evidence=ev)
+                self.log(pid, "security", f.detail)
+                self.wt.restore_paths(path, bad, base_sha)
         return findings
 
     async def _review(self, pid: str, spec: TaskSpec, n: int, implementer: str, reviewer: str | None, path: Path,

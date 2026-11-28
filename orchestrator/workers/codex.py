@@ -156,12 +156,16 @@ class CodexWorker(Worker):
                 kill_argv = self.wsl.kill_command(self.wsl.linux(pidfile))
                 timeout = req.timeout_s + 30  # Linux-side timeout fires first; this is the backstop
 
-                async def on_kill() -> None:
-                    await run_process(kill_argv, cwd=".", env=build_worker_env(self.sec), timeout_s=30)
+                async def on_kill() -> bool:
+                    """Verified kill of the whole Linux process group (exit 0 only if the group is gone)."""
+                    r = await run_process(kill_argv, cwd=".", env=build_worker_env(self.sec), timeout_s=60)
+                    return r.returncode == 0
         except WslPathError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             return WorkerResult(worker=self.name, ok=False, error=str(exc))
-        extra: dict = {"on_kill": on_kill} if on_kill else {}
+        # WSL: the same verified group kill also runs after a NORMAL exit (descendants of codex may linger in
+        # the Linux process group); a failure keeps the record + pid file and raises WorkerUnavailable.
+        extra: dict = {"on_kill": on_kill, "cleanup": on_kill} if on_kill else {}
         if req.proc_dir:
             extra.update(proc_record=Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", label=f"codex {req.task_id}",
                          kill_argv=kill_argv if self.wsl is not None else None,
