@@ -43,6 +43,10 @@ class BudgetManager:
         self.store = store
         self.project_id = project_id
         self._warned = False
+        # In-flight reservations so concurrent tasks cannot all pass the same check.
+        self.reserved_usd = 0.0
+        self.reserved_tokens = 0
+        self.inflight_runs = 0
 
     # ------------------------------------------------------------- pricing
 
@@ -64,7 +68,8 @@ class BudgetManager:
     def estimate(self, model: str, prompt_text: str, cached_prefix_chars: int = 0, max_output_tokens: int | None = None) -> CostEstimate:
         total_in = estimate_tokens(prompt_text)
         cached = min(total_in, estimate_tokens("x" * cached_prefix_chars)) if cached_prefix_chars else 0
-        out = min(max_output_tokens or self.cfg.expected_output_tokens, self.cfg.expected_output_tokens)
+        # Reserve against the request's real output ceiling (max_tokens), not a typical value.
+        out = max_output_tokens or self.cfg.expected_output_tokens
         # Conservative: price the cacheable prefix as a cache *write* (worst case).
         usd = self.cost(model, TokenUsage(input_tokens=total_in - cached, cache_write_tokens=cached, output_tokens=out))
         return CostEstimate(model, total_in, cached, out, usd)
@@ -82,8 +87,8 @@ class BudgetManager:
         calls = self.store.count_ledger(self.project_id, source) if self.project_id else 0
         if calls >= self.cfg.max_supervisor_calls:
             raise BudgetExceeded(f"supervisor call limit reached ({calls}/{self.cfg.max_supervisor_calls})")
-        projected_usd = s["cost_usd"] + est.usd
-        projected_tok = s["tokens"] + est.input_tokens + est.output_tokens
+        projected_usd = s["cost_usd"] + self.reserved_usd + est.usd
+        projected_tok = s["tokens"] + self.reserved_tokens + est.input_tokens + est.output_tokens
         if projected_usd > self.cfg.max_usd * self.cfg.suspend_fraction:
             raise BudgetExceeded(
                 f"projected spend ${projected_usd:.4f} would exceed {self.cfg.suspend_fraction:.0%} of "
@@ -97,6 +102,13 @@ class BudgetManager:
                 self.project_id, "budget_warning",
                 f"spend approaching limit: ${projected_usd:.4f} of ${self.cfg.max_usd:.2f}",
             )
+        self.reserved_usd += est.usd
+        self.reserved_tokens += est.input_tokens + est.output_tokens
+
+    def release(self, est: CostEstimate) -> None:
+        """Drop a reservation once the request finished (its actual usage is in the ledger)."""
+        self.reserved_usd = max(0.0, self.reserved_usd - est.usd)
+        self.reserved_tokens = max(0, self.reserved_tokens - est.input_tokens - est.output_tokens)
 
     def record(self, source: str, model: str, usage: TokenUsage, *, billable: bool, simulated: bool,
                cost_usd: float | None = None, note: str = "") -> float:
@@ -113,9 +125,13 @@ class BudgetManager:
     def check_worker_run(self) -> None:
         if self.project_id is None:
             return
-        runs = self.store.count_ledger(self.project_id, "worker:")
+        runs = self.store.count_ledger(self.project_id, "worker:") + self.inflight_runs
         if runs >= self.cfg.max_worker_runs:
             raise IterationLimitReached(f"worker run limit reached ({runs}/{self.cfg.max_worker_runs})")
+        self.inflight_runs += 1
+
+    def release_worker_run(self) -> None:
+        self.inflight_runs = max(0, self.inflight_runs - 1)
 
     def summary(self) -> dict[str, float | int]:
         b = self.spent()

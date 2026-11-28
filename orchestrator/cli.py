@@ -64,6 +64,16 @@ def _orch(args, scenario=None) -> Orchestrator:
                         scenario=scenario, approval_prompt=prompt)
 
 
+def _store(args) -> StateStore:
+    """State store for the repo, resolved through the same config (and state_dir) as run/resume."""
+    repo = Path(args.repo).resolve()
+    cfg = load_config(_config_path(repo, getattr(args, "config", None)))
+    db = repo / cfg.state_dir / "state.db"
+    if not db.exists():
+        sys.exit(f"no orchestrator state at {db}")
+    return StateStore(db)
+
+
 def _pid(store: StateStore, explicit: str | None) -> str:
     if explicit:
         return explicit
@@ -121,7 +131,7 @@ def cmd_resume(args) -> None:
 
 
 def cmd_pause(args) -> None:
-    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    store = _store(args)
     pid = _pid(store, args.project)
     store.request_pause(pid)
     print(f"pause requested for {pid}; the engine stops at the next phase boundary")
@@ -153,7 +163,7 @@ def _print_status(store: StateStore, pid: str, events: int = 15) -> None:
 
 
 def cmd_status(args) -> None:
-    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    store = _store(args)
     if args.all:
         for p in store.list_projects():
             print(f"{p['id']}  {p['status']:<18} {p['objective'][:70]}")
@@ -162,19 +172,19 @@ def cmd_status(args) -> None:
 
 
 def cmd_approvals(args) -> None:
-    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    store = _store(args)
     for a in store.approvals():
         print(f"#{a['id']} {a['status']:<8} [{a['category']}] {a['detail']} (project {a['project_id']})")
 
 
 def cmd_decide(args, approved: bool) -> None:
-    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    store = _store(args)
     store.decide_approval(args.id, approved)
     print(f"approval #{args.id} {'approved' if approved else 'denied'}; run `orch resume` to continue")
 
 
 def cmd_budget(args) -> None:
-    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    store = _store(args)
     pid = _pid(store, args.project)
     for r in store.ledger_rows(pid):
         print(f"{r['ts']} {r['source']:<28} {r['model']:<18} in={r['input_tokens']:>7} out={r['output_tokens']:>6} "

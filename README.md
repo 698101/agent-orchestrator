@@ -24,7 +24,7 @@ CLIs on your existing subscriptions.
 
 ```powershell
 cd agent-orchestrator
-py -m pytest -q                       # 52 offline tests (fake workers, simulated supervisor)
+py -m pytest -q                       # 62 offline tests (fake workers, simulated supervisor)
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
 py examples/verify_workers.py         # live: each worker does a tiny implement + read-only review
 py -m orchestrator demo               # offline end-to-end demo (deterministic scripted workers)
@@ -185,7 +185,8 @@ If it reached Claude Code, Claude Code would switch from subscription billing to
 - **Approvals** (`[approvals.policy]`, values `auto` / `ask` / `deny`): `promote_to_base`, `delete_worktree` and `run_unlisted_command` default to **ask**. `protected_path_change` and `live_trading_code` default to **deny**. A pending approval pauses the project until `orch approve <id>`.
 - **No live trading**: added diff lines are scanned for broker and order APIs (`submit_order`, alpaca, ib_insync, ccxt…). Matches are denied and escalated.
 - **Provider limits**: usage-limit and auth errors put the project in `worker_unavailable`. The engine never retries around them or switches auth.
-- **Honest limitation**: the CLI sandboxes are the boundary. Agents can still run the tests they write, which is arbitrary code inside the worktree. For hostile workloads, run the whole orchestrator in a VM or container.
+- **Open limitation (audit findings #1 and #2)**: validation runs the project's tests, which the agents wrote, *on the host*, outside the CLI sandboxes. A hostile `conftest.py` could read or write the user's files or neuter the hidden acceptance tests. Until validation runs in an OS-level sandbox (container, VM or AppContainer), use the orchestrator only on workloads you'd be willing to run yourself. See [docs/AUDIT.md](docs/AUDIT.md).
+- **Deterministic gates**: the engine overrides any supervisor ACCEPT, or project completion, when criteria fail, a security violation exists, or the independent review is missing or has high/critical issues. Decisions are persisted and then applied idempotently. Merges use the exact validated commit. A repository lease (`.orch/run.lock`) allows one orchestrator process per repo.
 
 ## Demo scenario (`examples/scenario_pricestats.json`)
 
@@ -202,9 +203,13 @@ hidden tests fail → independent reviewer flags two high-severity issues → su
 corrective instructions → attempt 2 passes → reviewer approves → merge → project acceptance on the
 integration branch → supervisor marks the project complete.
 
+## Independent audit
+
+Codex audited commit `5b2e9f0` read-only (`py examples/independent_audit.py codex`). It made 14 findings, all of which were confirmed. 12 are fixed with regression tests and 2 are open limitations. The disposition is in [docs/AUDIT.md](docs/AUDIT.md).
+
 ## Tests
 
-`py -m pytest -q` runs 52 tests with no network and no CLIs. They cover:
+`py -m pytest -q` runs 62 tests with no network and no CLIs. They cover:
 
 - the full correction loop
 - real concurrency
@@ -225,4 +230,5 @@ integration branch → supervisor marks the project complete.
 - the mock supervisor rules
 - the Fable request shape, caching, refusal and invalid output
 - the live transport staying disabled by default
+- audit regressions: decision recovery, atomic planning, task-id grammar, invariant gates, reviewer commits, lease, budget reservations, CLI state dir, WSL identity
 - WSL path translation, worktree git env, env isolation, process-group kill, availability checks and machine-profile layering

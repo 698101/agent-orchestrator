@@ -95,6 +95,11 @@ class CodexWorker(Worker):
                                 pidfile_linux=lx(pidfile),
                                 env_extra=git_env_for_worktree(req.workdir, self.cfg.wsl.mount_root))
 
+    async def _ensure_wsl_identity(self) -> None:
+        if self.wsl is not None and self.wsl.needs_identity():
+            res = await run_process(self.wsl.identity_probe(), cwd=".", env=build_worker_env(self.sec), timeout_s=60)
+            self.wsl.set_identity(res.stdout)
+
     async def check_available(self) -> tuple[bool, str]:
         env = build_worker_env(self.sec)
         if self.wsl is None:
@@ -111,6 +116,10 @@ class CodexWorker(Worker):
             names = [n.strip().strip("\x00") for n in lst.stdout.replace("\x00", "").splitlines() if n.strip()]
             if self.cfg.wsl.distro not in names:
                 return False, f"WSL distro {self.cfg.wsl.distro!r} not installed (have {names})"
+        try:
+            await self._ensure_wsl_identity()
+        except WslPathError as exc:
+            return False, str(exc)
         exe = self.cfg.wsl.executable
         probe = self.wsl.command(["sh", "-c", 'command -v timeout >/dev/null || { echo "no timeout(1)"; exit 3; }; '
                                   '"$0" --version && "$0" login status', exe],
@@ -136,6 +145,7 @@ class CodexWorker(Worker):
             if self.wsl is None:
                 argv = self.build_argv(req, last_msg, schema_path)
             else:
+                await self._ensure_wsl_identity()
                 pidfile = str(tmp / f"run-{uuid.uuid4().hex[:8]}.pid")
                 argv = self.build_wsl_argv(req, last_msg, schema_path, pidfile)
                 kill_argv = self.wsl.kill_command(self.wsl.linux(pidfile))

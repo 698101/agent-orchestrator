@@ -181,7 +181,10 @@ class AnthropicSupervisor(Supervisor):
                                    cached_prefix_chars=len(system_text) if self.cfg.prompt_caching else 0,
                                    max_output_tokens=self.cfg.max_tokens)
         self.budget.check_before(est, source="supervisor")  # raises BudgetExceeded -> project suspends
-        resp = await self.transport.send(op, request, context)
+        try:
+            resp = await self.transport.send(op, request, context)
+        finally:
+            self.budget.release(est)
         u = resp.get("usage") or {}
         usage = TokenUsage(input_tokens=int(u.get("input_tokens") or 0), output_tokens=int(u.get("output_tokens") or 0),
                            cache_read_tokens=int(u.get("cache_read_input_tokens") or 0),

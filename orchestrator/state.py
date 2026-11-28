@@ -148,6 +148,19 @@ class StateStore:
     def save_plan(self, pid: str, plan: Plan) -> None:
         self._exec("UPDATE projects SET plan_json=?, updated=? WHERE id=?", (plan.model_dump_json(), utcnow(), pid))
 
+    def save_plan_with_tasks(self, pid: str, plan: Plan, round_no: int = 1) -> None:
+        """Persist plan, initial task rows and round atomically (a crash cannot leave a plan without tasks)."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.save_plan(pid, plan)
+            for t in plan.tasks:
+                self.add_task(pid, t)
+            self.set_round(pid, round_no)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
     def get_plan(self, pid: str) -> Plan | None:
         row = self.get_project(pid)
         return Plan.model_validate_json(row["plan_json"]) if row and row["plan_json"] else None

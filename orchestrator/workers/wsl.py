@@ -69,6 +69,24 @@ def git_env_for_worktree(workdir: str | Path, mount_root: str = "/mnt/") -> dict
 class WslRuntime:
     def __init__(self, cfg: WslConfig):
         self.cfg = cfg
+        # Filled by `set_identity` from a probe when user/home are not configured, so the isolated env never
+        # guesses (e.g. HOME=/root for a distro whose default user is not root).
+        self.resolved_user: str | None = cfg.user
+        self.resolved_home: str | None = cfg.home
+
+    def needs_identity(self) -> bool:
+        # A configured user implies /home/<user> (or `home` if set); only an unknown user needs the probe.
+        return self.resolved_user is None
+
+    def identity_probe(self) -> list[str]:
+        return [*self.base(), "-e", "sh", "-c", 'id -un; printf "%s\\n" "$HOME"']
+
+    def set_identity(self, probe_stdout: str) -> None:
+        lines = [l.strip() for l in probe_stdout.splitlines() if l.strip()]
+        if len(lines) < 2 or not lines[1].startswith("/"):
+            raise WslPathError(f"could not determine WSL user/home from {probe_stdout!r}")
+        self.resolved_user = self.resolved_user or lines[0]
+        self.resolved_home = self.resolved_home or lines[1]
 
     def linux(self, path: str | Path) -> str:
         return to_linux_path(path, self.cfg.mount_root)
@@ -82,11 +100,14 @@ class WslRuntime:
         return argv
 
     def linux_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        home = self.cfg.home or (f"/home/{self.cfg.user}" if self.cfg.user and self.cfg.user != "root" else "/root")
+        user = self.resolved_user
+        home = self.resolved_home or (f"/home/{user}" if user and user != "root" else ("/root" if user == "root" else None))
+        if home is None or user is None:
+            raise WslPathError("WSL user/home unknown: configure workers.codex.wsl.user or run the identity probe")
         env = {
             "HOME": home,
-            "USER": self.cfg.user or "",
-            "LOGNAME": self.cfg.user or "",
+            "USER": user,
+            "LOGNAME": user,
             "PATH": ":".join(self.cfg.linux_path),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",

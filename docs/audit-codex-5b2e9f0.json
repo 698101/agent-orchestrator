@@ -1,0 +1,92 @@
+{
+  "commit": "5b2e9f0",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "Static audit found exploitable isolation gaps, recovery defects, and budget races. No files were modified; tests were inspected but not executed.",
+  "issues": [
+    {
+      "severity": "critical",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.run_command executes worker-controlled Python directly on the host through run_process, outside either CLI sandbox. A worker can add conftest.py or shadow pytest with pytest.py; validation then executes it with the orchestrator user's filesystem and network access. It can modify the parent .orch/state.db, approvals, budget ledger, other worktrees, or read credential files. Environment scrubbing does not prevent filesystem access.",
+      "suggestion": "Run validation in an OS-enforced sandbox with an isolated filesystem, no credentials or network, and no writable access to orchestration controls or shared git metadata."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.evaluate and hidden_files_present expose hidden test source to worker-controlled code in the same Python process. A conftest.py can read or rewrite injected tests, deselect them, or force a successful exit. The orchestrator trusts exit code zero, so hidden acceptance can be bypassed without modifying protected files during the worker run.",
+      "suggestion": "Keep the acceptance harness outside worker-controlled discovery and configuration. Execute candidate code through a constrained interface and verify that the expected acceptance cases actually ran."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._run_attempt persists DECIDED before requesting merge approval or applying the task status. _run_task treats a DECIDED attempt on a still-running task as a reason to start another implementation. Thus asking for merge approval deterministically repeats completed work on resume; a crash after merging but before marking ACCEPTED does likewise. A crash after a REVISE decision can also lose its corrective instructions.",
+      "suggestion": "Resume persisted decisions by idempotently applying their pending effects. Add an explicit decision-applied checkpoint and atomically persist the associated task updates."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator.run saves plan_json before inserting tasks, with each StateStore statement independently committed. A crash between these operations leaves a saved plan with missing tasks. Resume skips task creation because the plan exists, and the scheduler evaluates only stored task rows, potentially completing a project with planned work omitted.",
+      "suggestion": "Persist the plan, initial task rows, and round in one SQLite transaction, or reconcile all planned tasks idempotently during recovery."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/worktree.py",
+      "description": "WorktreeManager.task_path and task_branch use the lossy _safe transformation, while Orchestrator._validate_plan checks uniqueness only before transformation. Distinct IDs such as 'a/b' and 'a-b' share a branch and worktree. Parallel workers then edit, validate, reset, and commit the same checkout, corrupting task isolation and evidence.",
+      "suggestion": "Use unique opaque directory and branch identifiers, or reject task IDs outside a strict safe grammar and verify mapped-name uniqueness."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._run_attempt interpolates the unvalidated supervisor-provided task ID into log_base. An absolute ID such as '/tmp/audit' discards the logs-directory prefix, causing run_process to create or overwrite '/tmp/audit-a1-implement-<worker>.log'. TaskSpec accepts arbitrary strings and _validate_plan does not reject absolute paths.",
+      "suggestion": "Validate task IDs and derive log filenames from opaque identifiers. Resolve every output path and enforce containment within logs_dir."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._sanitize_decision only adjusts worker names. _run_attempt obeys an ACCEPT response even when validation failed or ev.security contains denied live-trading or protected-path violations. _final_assessment similarly trusts complete=true despite failed criteria or unfinished tasks. These controls therefore depend on untrusted supervisor judgment rather than deterministic enforcement.",
+      "suggestion": "Reject acceptance locally whenever mandatory criteria, security checks, worker success, or independent review requirements fail. Enforce project completion invariants before marking COMPLETED."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator.resume/run have no exclusive repository execution lease. A second resume can execute the same attempt while the first worker is still running, including discard_uncommitted on its checkout. recover also unconditionally deletes index.lock files across all worktrees without checking whether another git process owns them. WorktreeManager.lock protects only one Python instance.",
+      "suggestion": "Acquire a repository-wide interprocess lease before execution or recovery. Remove git locks only after establishing that their owning operation is no longer active."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._review detects only uncommitted changes, not changes to HEAD. A reviewer that commits modifications leaves a clean status and passes this check. The eventual merge uses the mutable branch rather than the recorded validated head_sha, allowing unvalidated committed changes into integration.",
+      "suggestion": "Verify HEAD and the complete worktree against the validated snapshot after review, and merge only the exact validated commit."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/budget.py",
+      "description": "BudgetManager.check_before and check_worker_run count only completed ledger entries. Concurrent tasks can all pass their checks before awaiting workers or AnthropicSupervisor._call transports, then collectively exceed the configured dollar, token, call, or worker-run limits. Interrupted executions are not counted at all.",
+      "suggestion": "Atomically reserve budget and run slots before starting work, include outstanding reservations in checks, and reconcile reservations after completion or recovery."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/budget.py",
+      "description": "BudgetManager.estimate uses min(max_output_tokens, expected_output_tokens). With defaults, it budgets 4,000 output tokens while AnthropicSupervisor.build_request permits 16,000. A single authorized live request can therefore exceed the remaining budget even without concurrency.",
+      "suggestion": "Reserve against the actual request output ceiling, or reduce the outgoing max_tokens to the amount covered by the reservation."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/validation.py",
+      "description": "hidden_files_present keeps overwritten-file backups only in memory and relies on finally for cleanup. Abrupt process death leaves injected tests behind and loses the original contents. On resume, those injected contents become the new backup and are restored afterward, leaving hidden tests available to subsequent workers and potentially replacing original tracked files.",
+      "suggestion": "Validate in a disposable checkout, or durably journal injection and backups before writing and restore them during recovery."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/cli.py",
+      "description": "cmd_pause, cmd_status, cmd_approvals, cmd_decide, and cmd_budget hardcode '.orch/state.db', ignoring both --config and the configurable state_dir used by run/resume. With a custom state directory, pause cannot stop the real project and approvals cannot unblock it; these commands may create a separate empty database.",
+      "suggestion": "Resolve configuration and state_dir consistently through a shared state-store factory."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/wsl.py",
+      "description": "WslRuntime.linux_env sets HOME='/root' when cfg.user is omitted, although base() then launches WSL as the distribution's default user. On a distribution whose default user is non-root, the adapter looks for authentication in the wrong home and can fail availability checks despite a valid existing login.",
+      "suggestion": "Resolve the selected WSL user's actual home directory before constructing the isolated environment, including when the default user is selected."
+    }
+  ]
+}
