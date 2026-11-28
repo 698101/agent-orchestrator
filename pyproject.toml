@@ -1,0 +1,16 @@
+[project]
+name = "agent-orchestrator"
+version = "0.1.0"
+description = "Supervisor + interchangeable CLI coding-agent workers (Codex, Claude Code) orchestration framework"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.5"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+live-supervisor = ["anthropic"]  # only needed once the Fable supervisor is funded and enabled
+
+[project.scripts]
+orch = "orchestrator.cli:main"
+
+[tool.setuptools]
+packages = ["orchestrator", "orchestrator.workers", "orchestrator.supervisor"]

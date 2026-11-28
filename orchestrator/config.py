@@ -1,0 +1,152 @@
+"""Orchestrator configuration (TOML file -> validated Pydantic model).
+
+Switching from the MockSupervisor to a live Fable supervisor is a config-only
+change: set ``supervisor.kind = "anthropic"``, ``supervisor.anthropic.transport
+= "live"`` and ``supervisor.anthropic.enabled = true`` (plus install the
+``anthropic`` package and provide an API key). Nothing live happens by default.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class _Cfg(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ModelPrice(_Cfg):
+    """USD per million tokens."""
+
+    input: float
+    output: float
+    cache_write: float
+    cache_read: float
+
+
+DEFAULT_PRICES: dict[str, ModelPrice] = {
+    # Anthropic first-party list prices (cached 2026-11); override in config if they change.
+    "claude-fable-5-2": ModelPrice(input=8.0, output=40.0, cache_write=10.0, cache_read=0.20),
+    "claude-opus-5-5": ModelPrice(input=4.0, output=20.0, cache_write=5.0, cache_read=0.20),
+    "claude-sonnet-5-5": ModelPrice(input=2.0, output=10.0, cache_write=2.5, cache_read=0.10),
+}
+
+
+class BudgetConfig(_Cfg):
+    # API expenditure limits apply to *billable* supervisor calls (real or simulated).
+    max_usd: float = 5.0
+    max_tokens: int = 2_000_000
+    warn_fraction: float = 0.8
+    suspend_fraction: float = 0.95  # suspend once spend + next estimate crosses this share
+    max_supervisor_calls: int = 200
+    max_worker_runs: int = 60  # hard iteration cap per project (implement + review runs)
+    expected_output_tokens: int = 4000  # used for pre-request estimates
+    prices: dict[str, ModelPrice] = Field(default_factory=lambda: dict(DEFAULT_PRICES))
+
+
+class AnthropicSupervisorConfig(_Cfg):
+    enabled: bool = False  # must be flipped deliberately
+    transport: Literal["simulated", "live"] = "simulated"
+    model: str = "claude-fable-5-2"
+    max_tokens: int = 16000
+    effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    use_refusal_fallbacks: bool = True
+    prompt_caching: bool = True
+    context_token_budget: int = 60_000  # evidence digest is compressed to fit this
+    api_key_env: str = "ANTHROPIC_API_KEY"  # read only by the live transport, never passed to workers
+
+
+class SupervisorConfig(_Cfg):
+    kind: Literal["mock", "anthropic"] = "mock"
+    # Default role -> worker preference used by the mock supervisor.
+    prefer: dict[str, str] = Field(default_factory=lambda: {"implement": "codex", "review": "claude"})
+    rotate_after_failures: int = 2  # switch implementer after this many failed attempts
+    anthropic: AnthropicSupervisorConfig = Field(default_factory=AnthropicSupervisorConfig)
+
+
+class ClaudeWorkerConfig(_Cfg):
+    enabled: bool = True
+    executable: str = "claude"
+    model: str | None = None  # None = subscription default
+    effort: str | None = None
+    implement_tools: str = "Read,Edit,Write,Glob,Grep,Bash"
+    review_tools: str = "Read,Glob,Grep"
+    allowed_bash: list[str] = Field(
+        default_factory=lambda: ["Bash(py -m pytest:*)", "Bash(python -m pytest:*)", "Bash(pytest:*)"]
+    )
+
+
+class CodexWorkerConfig(_Cfg):
+    enabled: bool = True
+    executable: str = "codex"
+    model: str | None = None
+
+
+class FakeWorkerConfig(_Cfg):
+    names: list[str] = Field(default_factory=list)  # registered as fake (tests/demo)
+
+
+class WorkersConfig(_Cfg):
+    claude: ClaudeWorkerConfig = Field(default_factory=ClaudeWorkerConfig)
+    codex: CodexWorkerConfig = Field(default_factory=CodexWorkerConfig)
+    timeout_s: float = 1200
+    test_command_hint: str = "py -m pytest -q"
+
+
+class ApprovalConfig(_Cfg):
+    # category -> "auto" | "ask" | "deny"
+    policy: dict[str, Literal["auto", "ask", "deny"]] = Field(
+        default_factory=lambda: {
+            "merge_to_integration": "auto",  # orchestrator-owned branch
+            "promote_to_base": "ask",  # touching the user's real branch
+            "reset_worktree": "auto",  # orchestrator-owned scratch worktree
+            "delete_worktree": "ask",
+            "run_unlisted_command": "ask",
+            "protected_path_change": "deny",
+            "live_trading_code": "deny",
+        }
+    )
+
+
+class SecurityConfig(_Cfg):
+    protected_globs: list[str] = Field(
+        default_factory=lambda: [".orch/**", ".orch", "orchestrator.toml", ".git/**", ".github/workflows/**"]
+    )
+    command_allowlist: list[list[str]] = Field(
+        default_factory=lambda: [["{python}", "-m", "pytest"], ["{python}", "-m", "compileall"]]
+    )
+    env_passthrough: list[str] = Field(
+        default_factory=lambda: [
+            "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP",
+            "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+            "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "USERNAME", "LANG", "TERM",
+            "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "CODEX_HOME", "XDG_CONFIG_HOME",
+            "CLAUDE_CONFIG_DIR", "PYTHONIOENCODING",
+        ]
+    )
+    max_output_chars: int = 200_000
+
+
+class OrchestratorConfig(_Cfg):
+    state_dir: str = ".orch"  # relative to the target repo
+    base_branch: str | None = None  # detected when None
+    integration_branch: str = "orch/integration"
+    max_concurrency: int = 2
+    supervisor: SupervisorConfig = Field(default_factory=SupervisorConfig)
+    workers: WorkersConfig = Field(default_factory=WorkersConfig)
+    fake_workers: FakeWorkerConfig = Field(default_factory=FakeWorkerConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    approvals: ApprovalConfig = Field(default_factory=ApprovalConfig)
+    security: SecurityConfig = Field(default_factory=SecurityConfig)
+
+
+def load_config(path: str | Path | None) -> OrchestratorConfig:
+    if path is None or not Path(path).exists():
+        return OrchestratorConfig()
+    with open(path, "rb") as fh:
+        data = tomllib.load(fh)
+    return OrchestratorConfig.model_validate(data)

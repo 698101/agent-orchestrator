@@ -1,0 +1,200 @@
+# agent-orchestrator
+
+A small Python framework that coordinates a **supervisor** and two interchangeable
+**coding-agent workers**: OpenAI Codex CLI and Claude Code. They plan, implement,
+cross-review, validate and correct software in isolated git worktrees, with
+persistent state, budget controls and human approval gates.
+
+The supervisor is currently a deterministic **MockSupervisor**. Optionally it runs as a
+**simulated Fable 5.2 adapter**, which builds real Messages API requests but answers
+them offline. Nothing makes paid API calls. The workers run through their official
+CLIs on your existing subscriptions.
+
+> Scope: orchestration infrastructure only. No trading system yet, and live trading
+> is actively blocked (see Security).
+
+## Requirements
+
+- Python 3.11+ (tested on 3.13), `pydantic>=2`, `pytest`. No other runtime dependencies.
+- git ≥ 2.30
+- Claude Code CLI logged in with a claude.ai subscription (`claude auth status` shows `"authMethod": "claude.ai"`).
+- Codex CLI logged in with ChatGPT (`codex login status`).
+
+## Quick start
+
+```powershell
+cd agent-orchestrator
+py -m pytest -q                       # 44 offline tests (fake workers, simulated supervisor)
+py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
+py examples/verify_workers.py         # live: each worker does a tiny implement + read-only review
+py -m orchestrator demo               # offline end-to-end demo (deterministic scripted workers)
+py -m orchestrator demo --live        # same scenario with the real Codex + Claude Code CLIs
+```
+
+On your own repository:
+
+```powershell
+py -m orchestrator init   --repo C:\path\to\repo          # writes .orch/config.toml
+py -m orchestrator run    --repo C:\path\to\repo --objective "Add X with tests"
+py -m orchestrator run    --repo C:\path\to\repo --scenario plan.json   # explicit mock-supervisor plan
+py -m orchestrator status --repo C:\path\to\repo
+py -m orchestrator pause  --repo C:\path\to\repo          # from another terminal; stops at next phase boundary
+py -m orchestrator resume --repo C:\path\to\repo
+py -m orchestrator approvals / approve <id> / deny <id> --repo ...
+py -m orchestrator budget --repo C:\path\to\repo          # per-call token/cost ledger
+py -m orchestrator promote --repo C:\path\to\repo         # merge orch/integration into your branch (approval required)
+```
+
+## Architecture
+
+```
+            objective
+                │
+        ┌───────▼────────┐   plan / assess_task / assess_project  (Pydantic-validated JSON)
+        │   Supervisor   │◄──────────────────────────────────────────────┐
+        │ mock | anthropic(simulated|live)                               │
+        └───────┬────────┘                                               │
+                │ Plan: tasks, assignee, reviewer, acceptance criteria,  │ evidence (compressed)
+                │       hidden acceptance tests, dependencies            │
+        ┌───────▼──────────────────────── Engine ─────────────────────────┴──┐
+        │ scheduler (deps + asyncio concurrency)  →  per-task attempt loop:   │
+        │  1 implement  (assignee, own worktree, write-sandboxed)  ─ checkpoint│
+        │  2 security   (protected paths, integrity hashes, live-trading scan) │
+        │  3 validate   (allowlisted commands + supervisor-held hidden tests) ─ checkpoint │
+        │  4 review     (the OTHER worker, read-only, JSON schema)            ─ checkpoint │
+        │  5 decide     (supervisor: accept / revise / fail / escalate)       ─ checkpoint │
+        │  accept → merge into orch/integration; revise → corrective prompt   │
+        │ final: project acceptance on integration branch → supervisor verdict│
+        └───────┬──────────────────────────────┬──────────────────────────────┘
+                │                              │
+     ┌──────────▼─────────┐        ┌───────────▼─────────┐
+     │ CodexWorker         │        │ ClaudeCodeWorker     │   both implement Worker.run(req)
+     │ codex exec --json   │        │ claude -p --output-  │   → WorkerResult (untrusted)
+     │ --sandbox …         │        │ format json …        │
+     └─────────────────────┘        └──────────────────────┘
+   SQLite (.orch/state.db): projects, tasks, attempts(phase), events, ledger, approvals
+```
+
+| Module | Responsibility |
+|---|---|
+| `models.py` | Pydantic models for plans, tasks, evidence, decisions, worker I/O |
+| `config.py` | TOML config → validated model; prices, limits, approval policy |
+| `state.py` | SQLite persistence; every transition committed immediately (WAL) |
+| `engine.py` | Scheduler, attempt pipeline, checkpoints, recovery, final assessment |
+| `workers/` | `claude_code.py`, `codex.py` (CLI adapters), `fake.py` (deterministic), `base.py` (subprocess runner, kill-tree, limit detection) |
+| `supervisor/` | `base.py` interface, `mock.py` rules, `anthropic_adapter.py` (Fable, dormant), factory |
+| `budget.py` | Pricing, pre-request estimation, ledger, suspension, iteration caps |
+| `context.py` | Deterministic evidence compression to fit a token budget |
+| `security.py` | Env scrubbing, path guard, integrity monitor, allowlist, approvals, live-trading scan |
+| `validation.py` | Runs allowlisted validation commands; injects/removes hidden acceptance files |
+| `worktree.py` | Per-task git worktrees/branches; integration branch; promote |
+| `cli.py` | Terminal interface |
+
+### Worker CLI invocation (verified on Claude Code 2.1.332 / codex-cli 0.145.0)
+
+| | Claude Code | Codex |
+|---|---|---|
+| Headless | `claude -p --output-format json` (prompt on stdin) | `codex exec --json -o last.txt -` (prompt on stdin) |
+| Implement sandbox | `--permission-mode acceptEdits` (edits only inside cwd), tools `Read,Edit,Write,Glob,Grep,Bash`, Bash limited to `pytest` patterns | `--sandbox workspace-write -C <worktree>` (writes in cwd only, no network) |
+| Review sandbox | `--tools Read,Glob,Grep --permission-mode dontAsk` | `--sandbox read-only` |
+| Structured output | `--json-schema` → `structured_output` | `--output-schema file` → last message |
+| Isolation | `--setting-sources "" --strict-mcp-config --no-session-persistence --disable-slash-commands`; no WebFetch/WebSearch | `--ignore-user-config --ephemeral` |
+| Auth | subscription OAuth; `check_available` refuses any non-`claude.ai` auth method | ChatGPT login; refuses API-key login |
+
+`--bare` is deliberately **not** used: it forces `ANTHROPIC_API_KEY` auth, which would bill per token.
+
+### Recovery model
+
+Each attempt records a phase: `started → implemented → validated → reviewed → decided`.
+On `resume` (after Ctrl-C, a crash, a pause, a budget suspension, a provider usage limit or an approval):
+
+- `started`: partial uncommitted edits are discarded (approval category `reset_worktree`), and the implementer runs again.
+- `implemented` / `validated` / `reviewed`: the work is resumed from the next phase. Completed worker runs are never repeated.
+- Stale `index.lock` files are removed. Running subprocesses are killed as a process tree on cancel or timeout.
+
+### Supervisor → Fable transition (configuration only)
+
+```toml
+[supervisor]
+kind = "anthropic"
+[supervisor.anthropic]
+transport = "simulated"   # today: real request building + budget enforcement, mocked answers
+# Later, after funding:
+# enabled = true
+# transport = "live"      # requires `pip install anthropic` and ANTHROPIC_API_KEY in the orchestrator's env
+model = "claude-fable-5-2"
+effort = "high"
+```
+
+The adapter sends `claude-fable-5-2` with adaptive thinking (no `thinking` or sampling params, as the model requires).
+It sets `output_config.effort`, a strict `output_config.format` JSON schema per operation, and `cache_control`
+on the stable system and plan prefix. It enables server-side refusal fallbacks
+(`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`), which you can turn off with
+`use_refusal_fallbacks = false`. It treats `stop_reason: refusal` / `max_tokens` as errors.
+`LiveAnthropicTransport` refuses to start unless `enabled = true`, `transport = "live"` **and** the key is set.
+
+`ANTHROPIC_API_KEY` is never passed to workers: the env allowlist plus a hard deny-list prevent it.
+If it reached Claude Code, Claude Code would switch from subscription billing to API billing.
+
+### Budget controls (tested with simulated spend)
+
+- `max_usd`, `max_tokens`, `max_supervisor_calls`: these cover billable supervisor calls (simulated calls count, so they can be tested).
+- Pre-request estimation: chars/4 + 5%, output priced at `expected_output_tokens`, and the cacheable prefix priced as a cache write (worst case).
+- The project is suspended (`suspended_budget`) **before** any request whose estimate would cross `suspend_fraction` of the limit. There is a warning event at `warn_fraction`.
+- `max_worker_runs` is a hard iteration cap across implement and review runs.
+- Worker CLI usage is logged as non-billable. The "notional" list-price figure Claude Code reports is kept for visibility only.
+- Context compression (`context.py`) shrinks evidence to `context_token_budget`. Simulated prompt caching reports cache writes and then cache reads.
+- Raise a limit in config, then `orch resume`.
+
+### Security and reliability
+
+- **Isolation**: one git worktree and branch per task under `.orch/worktrees`. Accepted work merges into `orch/integration`. Your base branch changes only through `orch promote`, which needs approval.
+- **Directory restriction**: workers run with cwd set to their worktree under the CLI's own sandbox (acceptEdits / workspace-write / read-only).
+- **Credentials**: child processes get an allowlisted environment. Names matching `*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*` and similar are always dropped.
+- **Protected paths**: after every run, changes to `.git`, `.orch`, `orchestrator.toml`, CI workflows and hidden acceptance tests are reverted. The task is escalated to a human.
+- **Control integrity**: the orchestrator's code and config file are SHA-256-hashed at startup and re-checked after every worker run. Any change halts the project (`security halt`).
+- **Untrusted output**: worker and supervisor output is sanitised, size-capped and schema-validated. It is never executed. Diffs are framed as untrusted when shown to reviewers. Worker names in supervisor decisions are clamped, and reviewers are forced to differ from implementers.
+- **Commands**: validation commands must match the allowlist (`{python} -m pytest …`). Anything else needs approval.
+- **Approvals** (`[approvals.policy]`, values `auto` / `ask` / `deny`): `promote_to_base`, `delete_worktree` and `run_unlisted_command` default to **ask**. `protected_path_change` and `live_trading_code` default to **deny**. A pending approval pauses the project until `orch approve <id>`.
+- **No live trading**: added diff lines are scanned for broker and order APIs (`submit_order`, alpaca, ib_insync, ccxt…). Matches are denied and escalated.
+- **Provider limits**: usage-limit and auth errors put the project in `worker_unavailable`. The engine never retries around them or switches auth.
+- **Honest limitation**: the CLI sandboxes are the boundary. Agents can still run the tests they write, which is arbitrary code inside the worktree. For hostile workloads, run the whole orchestrator in a VM or container.
+
+## Demo scenario (`examples/scenario_pricestats.json`)
+
+The sample library `pricestats` gets three tasks:
+
+1. `t1-max-drawdown`: Codex implements it, Claude reviews.
+2. `t2-volatility`: Claude implements it, Codex reviews. It runs **concurrently** with t1.
+3. `t3-risk-report`: depends on t1 and t2. Codex implements, Claude reviews.
+
+Each task has supervisor-held hidden acceptance tests (`examples/acceptance/`). The implementer never sees them. The orchestrator injects them only during validation and then removes them.
+
+The offline demo's first t1 implementation is deliberately deficient: it returns a negative drawdown and doesn't validate inputs. The run shows the whole loop:
+hidden tests fail → independent reviewer flags two high-severity issues → supervisor issues REVISE with
+corrective instructions → attempt 2 passes → reviewer approves → merge → project acceptance on the
+integration branch → supervisor marks the project complete.
+
+## Tests
+
+`py -m pytest -q` runs 44 tests with no network and no CLIs. They cover:
+
+- the full correction loop
+- real concurrency
+- worker interchangeability
+- pause/resume
+- Ctrl-C mid-implementation → recovery
+- a crash after implementation → resume without re-running the worker
+- protected-path tampering
+- reviewer edits being reverted
+- the live-trading block
+- control-file tampering halting the project
+- merge and promote approvals
+- the attempt limit with worker rotation
+- a provider usage limit
+- simulated Fable budget suspension → raise the limit → resume
+- the iteration cap
+- adapter argv and output parsing for both CLIs
+- the mock supervisor rules
+- the Fable request shape, caching, refusal and invalid output
+- the live transport staying disabled by default

@@ -1,0 +1,59 @@
+{
+  "objective": "Extend the pricestats research library with risk metrics: maximum drawdown, annualized volatility and a combined risk report.",
+  "summary": "Two independent metric tasks run concurrently on different workers; a dependent report task integrates them. Each task is reviewed by the other worker and checked against supervisor-held acceptance tests.",
+  "tasks": [
+    {
+      "id": "t1-max-drawdown",
+      "title": "Implement max_drawdown",
+      "instructions": "Create module `pricestats/risk.py` with a function `max_drawdown(prices) -> float`.\n- `prices` is any iterable of numbers (list, tuple or generator).\n- Return the maximum peak-to-trough decline as a positive fraction (e.g. a fall from 120 to 60 is 0.5).\n- Return 0.0 for empty input, a single price, or a series that never declines.\n- Raise `ValueError` if any price is zero or negative.\nAdd unit tests in `tests/test_risk.py`. Do not modify existing tests.",
+      "assignee": "codex",
+      "reviewer": "claude",
+      "acceptance": [
+        {"id": "tests-pass", "description": "Full test suite (including supervisor-held acceptance tests) passes", "check": "command", "command": ["{python}", "-m", "pytest", "-q"]},
+        {"id": "files", "description": "pricestats/risk.py and tests/test_risk.py exist", "check": "files_exist", "paths": ["pricestats/risk.py", "tests/test_risk.py"]},
+        {"id": "review", "description": "Independent review by the other worker approves", "check": "review_approved"},
+        {"id": "secure", "description": "No security or protected-path findings", "check": "no_security_findings"}
+      ],
+      "hidden_files": {"tests/acceptance_hidden/test_t1_max_drawdown_hidden.py": "@file:acceptance/test_t1_max_drawdown_hidden.py"},
+      "max_attempts": 3
+    },
+    {
+      "id": "t2-volatility",
+      "title": "Implement annualized_volatility",
+      "instructions": "Create module `pricestats/volatility.py` with `annualized_volatility(returns, periods_per_year=252) -> float`.\n- Use the sample standard deviation (n-1 denominator) of `returns`, multiplied by sqrt(periods_per_year).\n- Raise `ValueError` if fewer than 2 returns are given or if periods_per_year <= 0.\n- Use only the Python standard library.\nAdd unit tests in `tests/test_volatility.py`. Do not modify existing tests.",
+      "assignee": "claude",
+      "reviewer": "codex",
+      "acceptance": [
+        {"id": "tests-pass", "description": "Full test suite (including supervisor-held acceptance tests) passes", "check": "command", "command": ["{python}", "-m", "pytest", "-q"]},
+        {"id": "files", "description": "pricestats/volatility.py and tests/test_volatility.py exist", "check": "files_exist", "paths": ["pricestats/volatility.py", "tests/test_volatility.py"]},
+        {"id": "review", "description": "Independent review by the other worker approves", "check": "review_approved"},
+        {"id": "secure", "description": "No security or protected-path findings", "check": "no_security_findings"}
+      ],
+      "hidden_files": {"tests/acceptance_hidden/test_t2_volatility_hidden.py": "@file:acceptance/test_t2_volatility_hidden.py"},
+      "max_attempts": 3
+    },
+    {
+      "id": "t3-risk-report",
+      "title": "Implement risk_report combining the metrics",
+      "instructions": "Add `risk_report(prices, periods_per_year=252) -> dict` to the `pricestats` package and export it from `pricestats/__init__.py` (so `from pricestats import risk_report` works). Implement it in `pricestats/report.py`.\n- Return exactly the keys `total_return` (last/first - 1), `max_drawdown` (from `pricestats.risk.max_drawdown`) and `annualized_volatility` (from `pricestats.volatility.annualized_volatility` applied to `pricestats.simple_returns(prices)`, passing periods_per_year through).\n- Raise `ValueError` if fewer than 3 prices are given.\nReuse the existing functions; do not duplicate their logic. Add tests in `tests/test_report.py`.",
+      "assignee": "codex",
+      "reviewer": "claude",
+      "depends_on": ["t1-max-drawdown", "t2-volatility"],
+      "acceptance": [
+        {"id": "tests-pass", "description": "Full test suite (including supervisor-held acceptance tests) passes", "check": "command", "command": ["{python}", "-m", "pytest", "-q"]},
+        {"id": "review", "description": "Independent review by the other worker approves", "check": "review_approved"},
+        {"id": "secure", "description": "No security or protected-path findings", "check": "no_security_findings"}
+      ],
+      "hidden_files": {"tests/acceptance_hidden/test_t3_report_hidden.py": "@file:acceptance/test_t3_report_hidden.py"},
+      "max_attempts": 3
+    }
+  ],
+  "project_acceptance": [
+    {"id": "full-suite", "description": "Entire suite including every supervisor-held acceptance test passes on the integration branch", "check": "command", "command": ["{python}", "-m", "pytest", "-q"]}
+  ],
+  "project_hidden_files": {
+    "tests/acceptance_hidden/test_t1_max_drawdown_hidden.py": "@file:acceptance/test_t1_max_drawdown_hidden.py",
+    "tests/acceptance_hidden/test_t2_volatility_hidden.py": "@file:acceptance/test_t2_volatility_hidden.py",
+    "tests/acceptance_hidden/test_t3_report_hidden.py": "@file:acceptance/test_t3_report_hidden.py"
+  }
+}

@@ -1,0 +1,308 @@
+"""Persistent project/task state in SQLite.
+
+Every state transition is committed immediately so that a crash, Ctrl-C or
+power loss leaves a consistent checkpoint the engine can resume from.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from pathlib import Path
+from typing import Any, Iterable
+
+from .models import (
+    AttemptPhase,
+    Plan,
+    ProjectStatus,
+    TaskDecision,
+    TaskEvidence,
+    TaskSpec,
+    TaskStatus,
+    utcnow,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    objective TEXT NOT NULL,
+    status TEXT NOT NULL,
+    status_reason TEXT DEFAULT '',
+    plan_json TEXT,
+    round INTEGER DEFAULT 0,
+    pause_requested INTEGER DEFAULT 0,
+    final_json TEXT,
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    project_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    spec_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER DEFAULT 0,
+    implementer TEXT,
+    reviewer TEXT,
+    branch TEXT,
+    worktree TEXT,
+    pending_instructions TEXT DEFAULT '',
+    last_decision_json TEXT,
+    updated TEXT NOT NULL,
+    PRIMARY KEY (project_id, id)
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    implementer TEXT NOT NULL,
+    reviewer TEXT,
+    phase TEXT NOT NULL,
+    base_sha TEXT,
+    head_sha TEXT,
+    evidence_json TEXT,
+    decision_json TEXT,
+    started TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    PRIMARY KEY (project_id, task_id, attempt)
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    data_json TEXT
+);
+CREATE TABLE IF NOT EXISTS ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    ts TEXT NOT NULL,
+    source TEXT NOT NULL,
+    model TEXT,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_write_tokens INTEGER DEFAULT 0,
+    cost_usd REAL DEFAULT 0,
+    billable INTEGER DEFAULT 0,
+    simulated INTEGER DEFAULT 0,
+    note TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    category TEXT NOT NULL,
+    key TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created TEXT NOT NULL,
+    decided TEXT
+);
+"""
+
+
+class StateStore:
+    def __init__(self, db_path: str | Path):
+        self.path = Path(db_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.path), timeout=30, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=30000")
+        self.conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _exec(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
+        return self.conn.execute(sql, tuple(params))
+
+    # ------------------------------------------------------------ projects
+
+    def create_project(self, objective: str, project_id: str | None = None) -> str:
+        pid = project_id or f"p-{uuid.uuid4().hex[:8]}"
+        now = utcnow()
+        self._exec(
+            "INSERT INTO projects (id, objective, status, created, updated) VALUES (?,?,?,?,?)",
+            (pid, objective, ProjectStatus.CREATED.value, now, now),
+        )
+        return pid
+
+    def get_project(self, pid: str) -> sqlite3.Row | None:
+        return self._exec("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+
+    def latest_project(self) -> sqlite3.Row | None:
+        return self._exec("SELECT * FROM projects ORDER BY created DESC, rowid DESC LIMIT 1").fetchone()
+
+    def list_projects(self) -> list[sqlite3.Row]:
+        return list(self._exec("SELECT * FROM projects ORDER BY created, rowid"))
+
+    def set_project_status(self, pid: str, status: ProjectStatus, reason: str = "") -> None:
+        self._exec(
+            "UPDATE projects SET status=?, status_reason=?, updated=? WHERE id=?",
+            (status.value, reason, utcnow(), pid),
+        )
+
+    def save_plan(self, pid: str, plan: Plan) -> None:
+        self._exec("UPDATE projects SET plan_json=?, updated=? WHERE id=?", (plan.model_dump_json(), utcnow(), pid))
+
+    def get_plan(self, pid: str) -> Plan | None:
+        row = self.get_project(pid)
+        return Plan.model_validate_json(row["plan_json"]) if row and row["plan_json"] else None
+
+    def set_round(self, pid: str, rnd: int) -> None:
+        self._exec("UPDATE projects SET round=?, updated=? WHERE id=?", (rnd, utcnow(), pid))
+
+    def save_final(self, pid: str, data: dict) -> None:
+        self._exec("UPDATE projects SET final_json=?, updated=? WHERE id=?", (json.dumps(data), utcnow(), pid))
+
+    def request_pause(self, pid: str, value: bool = True) -> None:
+        self._exec("UPDATE projects SET pause_requested=? WHERE id=?", (1 if value else 0, pid))
+
+    def pause_requested(self, pid: str) -> bool:
+        row = self._exec("SELECT pause_requested FROM projects WHERE id=?", (pid,)).fetchone()
+        return bool(row and row[0])
+
+    # ------------------------------------------------------------ tasks
+
+    def add_task(self, pid: str, spec: TaskSpec) -> None:
+        seq = self._exec("SELECT COUNT(*) FROM tasks WHERE project_id=?", (pid,)).fetchone()[0]
+        self._exec(
+            "INSERT OR IGNORE INTO tasks (project_id, id, seq, spec_json, status, implementer, reviewer, updated)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (pid, spec.id, seq, spec.model_dump_json(), TaskStatus.PENDING.value, spec.assignee, spec.reviewer, utcnow()),
+        )
+
+    def tasks(self, pid: str) -> list[sqlite3.Row]:
+        return list(self._exec("SELECT * FROM tasks WHERE project_id=? ORDER BY seq", (pid,)))
+
+    def task(self, pid: str, tid: str) -> sqlite3.Row:
+        row = self._exec("SELECT * FROM tasks WHERE project_id=? AND id=?", (pid, tid)).fetchone()
+        if row is None:
+            raise KeyError(tid)
+        return row
+
+    def update_task(self, pid: str, tid: str, **fields: Any) -> None:
+        if not fields:
+            return
+        fields["updated"] = utcnow()
+        cols = ", ".join(f"{k}=?" for k in fields)
+        vals = [v.value if hasattr(v, "value") else v for v in fields.values()]
+        self._exec(f"UPDATE tasks SET {cols} WHERE project_id=? AND id=?", (*vals, pid, tid))
+
+    # ------------------------------------------------------------ attempts
+
+    def start_attempt(self, pid: str, tid: str, attempt: int, implementer: str, reviewer: str | None, base_sha: str) -> None:
+        now = utcnow()
+        self._exec(
+            "INSERT OR REPLACE INTO attempts (project_id, task_id, attempt, implementer, reviewer, phase, base_sha,"
+            " started, updated) VALUES (?,?,?,?,?,?,?,?,?)",
+            (pid, tid, attempt, implementer, reviewer, AttemptPhase.STARTED.value, base_sha, now, now),
+        )
+
+    def update_attempt(
+        self,
+        pid: str,
+        tid: str,
+        attempt: int,
+        phase: AttemptPhase | None = None,
+        head_sha: str | None = None,
+        evidence: TaskEvidence | None = None,
+        decision: TaskDecision | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {"updated": utcnow()}
+        if phase is not None:
+            fields["phase"] = phase.value
+        if head_sha is not None:
+            fields["head_sha"] = head_sha
+        if evidence is not None:
+            fields["evidence_json"] = evidence.model_dump_json()
+        if decision is not None:
+            fields["decision_json"] = decision.model_dump_json()
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._exec(
+            f"UPDATE attempts SET {cols} WHERE project_id=? AND task_id=? AND attempt=?",
+            (*fields.values(), pid, tid, attempt),
+        )
+
+    def attempt(self, pid: str, tid: str, attempt: int) -> sqlite3.Row | None:
+        return self._exec(
+            "SELECT * FROM attempts WHERE project_id=? AND task_id=? AND attempt=?", (pid, tid, attempt)
+        ).fetchone()
+
+    def attempts(self, pid: str, tid: str | None = None) -> list[sqlite3.Row]:
+        if tid is None:
+            return list(self._exec("SELECT * FROM attempts WHERE project_id=? ORDER BY started", (pid,)))
+        return list(
+            self._exec("SELECT * FROM attempts WHERE project_id=? AND task_id=? ORDER BY attempt", (pid, tid))
+        )
+
+    # ------------------------------------------------------------ events
+
+    def log_event(self, pid: str | None, kind: str, message: str, data: dict | None = None) -> None:
+        self._exec(
+            "INSERT INTO events (project_id, ts, kind, message, data_json) VALUES (?,?,?,?,?)",
+            (pid, utcnow(), kind, message, json.dumps(data) if data else None),
+        )
+
+    def events(self, pid: str, kinds: list[str] | None = None) -> list[sqlite3.Row]:
+        rows = list(self._exec("SELECT * FROM events WHERE project_id=? ORDER BY id", (pid,)))
+        return [r for r in rows if kinds is None or r["kind"] in kinds]
+
+    # ------------------------------------------------------------ ledger
+
+    def add_ledger(self, pid: str | None, **row: Any) -> None:
+        row.setdefault("ts", utcnow())
+        cols = ", ".join(["project_id", *row.keys()])
+        qs = ", ".join("?" for _ in range(len(row) + 1))
+        self._exec(f"INSERT INTO ledger ({cols}) VALUES ({qs})", (pid, *row.values()))
+
+    def ledger_totals(self, pid: str | None = None, billable: bool | None = None) -> dict[str, float]:
+        sql = (
+            "SELECT COUNT(*) n, COALESCE(SUM(cost_usd),0) cost, COALESCE(SUM(input_tokens+output_tokens+"
+            "cache_read_tokens+cache_write_tokens),0) tokens FROM ledger WHERE 1=1"
+        )
+        params: list[Any] = []
+        if pid is not None:
+            sql += " AND project_id=?"
+            params.append(pid)
+        if billable is not None:
+            sql += " AND billable=?"
+            params.append(1 if billable else 0)
+        row = self._exec(sql, params).fetchone()
+        return {"calls": row["n"], "cost_usd": row["cost"], "tokens": row["tokens"]}
+
+    def ledger_rows(self, pid: str) -> list[sqlite3.Row]:
+        return list(self._exec("SELECT * FROM ledger WHERE project_id=? ORDER BY id", (pid,)))
+
+    def count_ledger(self, pid: str, source_prefix: str) -> int:
+        return self._exec(
+            "SELECT COUNT(*) FROM ledger WHERE project_id=? AND source LIKE ?", (pid, source_prefix + "%")
+        ).fetchone()[0]
+
+    # ------------------------------------------------------------ approvals
+
+    def find_approval(self, pid: str | None, category: str, key: str) -> sqlite3.Row | None:
+        return self._exec(
+            "SELECT * FROM approvals WHERE project_id IS ? AND category=? AND key=? ORDER BY id DESC LIMIT 1",
+            (pid, category, key),
+        ).fetchone()
+
+    def add_approval(self, pid: str | None, category: str, key: str, detail: str) -> int:
+        cur = self._exec(
+            "INSERT INTO approvals (project_id, category, key, detail, status, created) VALUES (?,?,?,?,?,?)",
+            (pid, category, key, detail, "pending", utcnow()),
+        )
+        return int(cur.lastrowid)
+
+    def decide_approval(self, approval_id: int, approved: bool) -> None:
+        self._exec(
+            "UPDATE approvals SET status=?, decided=? WHERE id=?",
+            ("approved" if approved else "denied", utcnow(), approval_id),
+        )
+
+    def approvals(self, pid: str | None = None, status: str | None = None) -> list[sqlite3.Row]:
+        rows = list(self._exec("SELECT * FROM approvals ORDER BY id"))
+        return [r for r in rows if (pid is None or r["project_id"] == pid) and (status is None or r["status"] == status)]

@@ -1,0 +1,232 @@
+"""Lightweight terminal interface: `py -m orchestrator <command>`."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from .config import load_config
+from .engine import Orchestrator
+from .factory import build_workers, load_scenario
+from .state import StateStore
+
+CONFIG_TEMPLATE = """# Orchestrator configuration. This file lives outside every worker worktree and is
+# integrity-checked; workers cannot modify it.
+
+max_concurrency = 2
+
+[supervisor]
+kind = "mock"            # "mock" | "anthropic"
+
+[supervisor.prefer]
+implement = "codex"
+review = "claude"
+
+[supervisor.anthropic]
+enabled = false          # live API calls stay impossible until this is true
+transport = "simulated"  # "simulated" | "live"
+model = "claude-fable-5-2"
+effort = "high"
+
+[budget]
+max_usd = 5.0
+max_worker_runs = 60
+
+[approvals.policy]
+merge_to_integration = "auto"
+promote_to_base = "ask"
+reset_worktree = "auto"
+delete_worktree = "ask"
+run_unlisted_command = "ask"
+protected_path_change = "deny"
+live_trading_code = "deny"
+"""
+
+
+def _config_path(repo: Path, explicit: str | None) -> Path:
+    return Path(explicit) if explicit else repo / ".orch" / "config.toml"
+
+
+def _interactive_prompt(category: str, detail: str) -> bool:
+    ans = input(f"\nAPPROVAL NEEDED [{category}]: {detail}\nApprove? [y/N] ").strip().lower()
+    return ans in ("y", "yes")
+
+
+def _orch(args, scenario=None) -> Orchestrator:
+    repo = Path(args.repo).resolve()
+    cpath = _config_path(repo, getattr(args, "config", None))
+    cfg = load_config(cpath)
+    prompt = _interactive_prompt if (sys.stdin.isatty() and not getattr(args, "no_interactive", False)) else None
+    return Orchestrator(repo, cfg, build_workers(cfg), config_path=cpath if cpath.exists() else None,
+                        scenario=scenario, approval_prompt=prompt)
+
+
+def _pid(store: StateStore, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    row = store.latest_project()
+    if row is None:
+        sys.exit("no projects found")
+    return row["id"]
+
+
+def cmd_init(args) -> None:
+    repo = Path(args.repo).resolve()
+    cpath = _config_path(repo, args.config)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    if cpath.exists():
+        print(f"config already exists: {cpath}")
+    else:
+        cpath.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+        print(f"wrote {cpath}")
+
+
+def cmd_check(args) -> None:
+    cfg = load_config(args.config)
+    workers = build_workers(cfg)
+
+    async def go():
+        for name, w in workers.items():
+            ok, info = await w.check_available()
+            print(f"{name:8} {'OK  ' if ok else 'FAIL'} {info}")
+    asyncio.run(go())
+
+
+def cmd_run(args) -> None:
+    scenario = load_scenario(args.scenario) if args.scenario else None
+    orch = _orch(args, scenario)
+    objective = args.objective or (scenario.objective if scenario else None)
+    if not objective:
+        sys.exit("--objective or --scenario required")
+    try:
+        asyncio.run(orch.start(objective))
+    except KeyboardInterrupt:
+        print("\ninterrupted; state saved. Resume with `orch resume`.")
+    _print_status(orch.store, _pid(orch.store, None))
+
+
+def cmd_resume(args) -> None:
+    orch = _orch(args)
+    pid = _pid(orch.store, args.project)
+    plan = orch.store.get_plan(pid)
+    orch.scenario = plan  # mock supervisor keeps the stored plan
+    try:
+        asyncio.run(orch.resume(pid))
+    except KeyboardInterrupt:
+        print("\ninterrupted; state saved.")
+    _print_status(orch.store, pid)
+
+
+def cmd_pause(args) -> None:
+    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    pid = _pid(store, args.project)
+    store.request_pause(pid)
+    print(f"pause requested for {pid}; the engine stops at the next phase boundary")
+
+
+def _print_status(store: StateStore, pid: str, events: int = 15) -> None:
+    p = store.get_project(pid)
+    print(f"\nproject {pid}  status={p['status']}  round={p['round']}")
+    if p["status_reason"]:
+        print(f"  reason: {p['status_reason']}")
+    print(f"  objective: {p['objective']}")
+    for t in store.tasks(pid):
+        d = json.loads(t["last_decision_json"]) if t["last_decision_json"] else {}
+        print(f"  - {t['id']:<22} {t['status']:<9} attempts={t['attempts']} impl={t['implementer']} "
+              f"review={t['reviewer']} last={d.get('action', '-')}")
+    led = store.ledger_totals(pid, billable=True)
+    nb = store.ledger_totals(pid, billable=False)
+    sim = sum(r["cost_usd"] for r in store.ledger_rows(pid) if r["billable"] and r["simulated"])
+    tag = " (SIMULATED - nothing billed)" if led["calls"] and abs(sim - led["cost_usd"]) < 1e-9 else ""
+    print(f"  budget: billable ${led['cost_usd']:.4f}{tag} over {led['calls']} supervisor call(s); "
+          f"{nb['calls']} worker run(s), {int(nb['tokens'])} worker tokens (subscription)")
+    pend = store.approvals(pid, "pending")
+    for a in pend:
+        print(f"  ! approval #{a['id']} pending [{a['category']}] {a['detail']}")
+    if events:
+        print("  recent events:")
+        for e in store.events(pid)[-events:]:
+            print(f"    {e['ts']} {e['kind']:<18} {e['message'][:150]}")
+
+
+def cmd_status(args) -> None:
+    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    if args.all:
+        for p in store.list_projects():
+            print(f"{p['id']}  {p['status']:<18} {p['objective'][:70]}")
+        return
+    _print_status(store, _pid(store, args.project), args.events)
+
+
+def cmd_approvals(args) -> None:
+    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    for a in store.approvals():
+        print(f"#{a['id']} {a['status']:<8} [{a['category']}] {a['detail']} (project {a['project_id']})")
+
+
+def cmd_decide(args, approved: bool) -> None:
+    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    store.decide_approval(args.id, approved)
+    print(f"approval #{args.id} {'approved' if approved else 'denied'}; run `orch resume` to continue")
+
+
+def cmd_budget(args) -> None:
+    store = StateStore(Path(args.repo).resolve() / ".orch" / "state.db")
+    pid = _pid(store, args.project)
+    for r in store.ledger_rows(pid):
+        print(f"{r['ts']} {r['source']:<28} {r['model']:<18} in={r['input_tokens']:>7} out={r['output_tokens']:>6} "
+              f"cache_r={r['cache_read_tokens']:>6} cache_w={r['cache_write_tokens']:>6} "
+              f"${r['cost_usd']:.4f} {'SIM' if r['simulated'] else ''} {r['note']}")
+
+
+def cmd_promote(args) -> None:
+    orch = _orch(args)
+    pid = _pid(orch.store, args.project)
+    print(asyncio.run(orch.promote(pid)))
+
+
+def cmd_demo(args) -> None:
+    from .demo import run_demo
+    workdir = args.workdir or str(Path(__file__).resolve().parent.parent / "demo-runs" / ("live" if args.live else "offline"))
+    report = asyncio.run(run_demo(live=args.live, workdir=workdir))
+    sys.exit(0 if report["status"] == "completed" else 1)
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(prog="orch", description="Multi-agent orchestration framework")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def repo_args(p, project=True):
+        p.add_argument("--repo", default=".", help="target git repository")
+        p.add_argument("--config", default=None, help="config TOML (default <repo>/.orch/config.toml)")
+        if project:
+            p.add_argument("--project", default=None, help="project id (default: latest)")
+
+    p = sub.add_parser("init", help="write a default config"); repo_args(p, False); p.set_defaults(fn=cmd_init)
+    p = sub.add_parser("check-workers", help="verify CLIs are installed and subscription-authenticated")
+    p.add_argument("--config", default=None); p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("run", help="start a new project"); repo_args(p, False)
+    p.add_argument("--objective"); p.add_argument("--scenario", help="mock-supervisor plan JSON")
+    p.add_argument("--no-interactive", action="store_true"); p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("resume", help="resume a paused/interrupted project"); repo_args(p)
+    p.add_argument("--no-interactive", action="store_true"); p.set_defaults(fn=cmd_resume)
+    p = sub.add_parser("pause", help="request a running project to pause"); repo_args(p); p.set_defaults(fn=cmd_pause)
+    p = sub.add_parser("status", help="show project status"); repo_args(p)
+    p.add_argument("--events", type=int, default=15); p.add_argument("--all", action="store_true"); p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("approvals", help="list approvals"); repo_args(p); p.set_defaults(fn=cmd_approvals)
+    p = sub.add_parser("approve", help="approve a pending operation"); repo_args(p); p.add_argument("id", type=int)
+    p.set_defaults(fn=lambda a: cmd_decide(a, True))
+    p = sub.add_parser("deny", help="deny a pending operation"); repo_args(p); p.add_argument("id", type=int)
+    p.set_defaults(fn=lambda a: cmd_decide(a, False))
+    p = sub.add_parser("budget", help="show the cost/token ledger"); repo_args(p); p.set_defaults(fn=cmd_budget)
+    p = sub.add_parser("promote", help="merge the integration branch into the base branch (approval required)")
+    repo_args(p); p.add_argument("--no-interactive", action="store_true"); p.set_defaults(fn=cmd_promote)
+    p = sub.add_parser("demo", help="run the end-to-end demo on the sample project")
+    p.add_argument("--live", action="store_true", help="use the real Codex and Claude Code CLIs")
+    p.add_argument("--workdir", default=None); p.set_defaults(fn=cmd_demo)
+
+    args = ap.parse_args(argv)
+    args.fn(args)

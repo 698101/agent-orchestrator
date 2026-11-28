@@ -1,0 +1,553 @@
+"""Orchestration engine: plan -> delegate -> validate -> cross-review -> decide -> correct.
+
+All progress is checkpointed in SQLite at phase boundaries so an interrupted
+project resumes from the last completed phase of each task attempt.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Callable
+
+from .budget import BudgetExceeded, BudgetManager, IterationLimitReached
+from .config import OrchestratorConfig
+from .models import (
+    AttemptPhase,
+    AttemptSummary,
+    DecisionAction,
+    Plan,
+    ProjectDecision,
+    ProjectEvidence,
+    ProjectStatus,
+    ReviewIssue,
+    ReviewReport,
+    SecurityFinding,
+    SupervisorContext,
+    TaskDecision,
+    TaskEvidence,
+    TaskOutcome,
+    TaskSpec,
+    TaskStatus,
+    ValidationResult,
+    WorkerRequest,
+    WorkerRole,
+)
+from .prompts import REVIEW_SCHEMA, implement_prompt, review_prompt
+from .security import (
+    ApprovalDenied,
+    ApprovalGate,
+    ApprovalRequired,
+    IntegrityMonitor,
+    protected_changes,
+    scan_for_live_trading,
+)
+from .state import StateStore
+from .supervisor import Supervisor, SupervisorError, build_supervisor
+from .validation import Validator
+from .workers.base import Worker, WorkerUnavailable
+from .worktree import GitError, WorktreeManager, git
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+EXCLUDES = [".orch/", "__pycache__/", ".pytest_cache/", "*.pyc"]
+
+
+class Paused(Exception):
+    pass
+
+
+class SecurityHalt(Exception):
+    pass
+
+
+class Orchestrator:
+    def __init__(
+        self,
+        repo: str | Path,
+        config: OrchestratorConfig,
+        workers: dict[str, Worker],
+        *,
+        config_path: str | Path | None = None,
+        scenario: Plan | None = None,
+        supervisor: Supervisor | None = None,
+        approval_prompt: Callable[[str, str], bool] | None = None,
+        echo: Callable[[str], None] | None = print,
+    ):
+        self.repo = Path(repo).resolve()
+        self.cfg = config
+        self.workers = workers
+        self.scenario = scenario
+        self._supervisor_override = supervisor
+        self.approval_prompt = approval_prompt
+        self.echo = echo
+        self.state_dir = self.repo / config.state_dir
+        self.logs_dir = self.state_dir / "logs"
+        self.store = StateStore(self.state_dir / "state.db")
+        self.wt = WorktreeManager(self.repo, self.state_dir / "worktrees", config.integration_branch, config.base_branch)
+        self._setup_git_excludes()
+        protected = [PACKAGE_DIR] + ([Path(config_path)] if config_path else [])
+        self.integrity = IntegrityMonitor(protected)
+        self._available: list[str] | None = None
+        self._halt = False
+
+    # ------------------------------------------------------------ utilities
+
+    def _setup_git_excludes(self) -> None:
+        common = Path(git(self.repo, "rev-parse", "--git-common-dir"))
+        if not common.is_absolute():
+            common = self.repo / common
+        excl = common / "info" / "exclude"
+        excl.parent.mkdir(parents=True, exist_ok=True)
+        existing = excl.read_text(encoding="utf-8") if excl.exists() else ""
+        missing = [e for e in EXCLUDES if e not in existing.splitlines()]
+        if missing:
+            with open(excl, "a", encoding="utf-8") as fh:
+                fh.write(("\n" if existing and not existing.endswith("\n") else "") + "\n".join(missing) + "\n")
+
+    def log(self, pid: str | None, kind: str, msg: str, data: dict | None = None) -> None:
+        self.store.log_event(pid, kind, msg, data)
+        if self.echo:
+            self.echo(f"[{time.strftime('%H:%M:%S')}] {kind:<18} {msg}")
+
+    def _check_pause(self, pid: str) -> None:
+        if self._halt or self.store.pause_requested(pid):
+            raise Paused("pause requested")
+
+    async def available_workers(self) -> list[str]:
+        if self._available is None:
+            avail = []
+            for name, w in self.workers.items():
+                ok, info = await w.check_available()
+                self.log(None, "worker_check", f"{name}: {'available' if ok else 'UNAVAILABLE'} ({info})")
+                if ok:
+                    avail.append(name)
+            self._available = avail
+        return self._available
+
+    def _gate(self, pid: str) -> ApprovalGate:
+        return ApprovalGate(self.cfg.approvals, self.store, pid, self.approval_prompt)
+
+    def _supervisor(self, budget: BudgetManager) -> Supervisor:
+        return self._supervisor_override or build_supervisor(self.cfg.supervisor, budget, self.scenario)
+
+    def _record_worker(self, budget: BudgetManager, role: str, res) -> None:
+        budget.record(f"worker:{res.worker}:{role}", res.worker, res.usage, billable=False, simulated=False,
+                      cost_usd=res.notional_cost_usd or 0.0, note=f"ok={res.ok} {res.duration_s:.0f}s")
+
+    # ------------------------------------------------------------ public API
+
+    async def start(self, objective: str) -> str:
+        pid = self.store.create_project(objective)
+        self.log(pid, "project_created", f"{pid}: {objective}")
+        await self.run(pid)
+        return pid
+
+    def recover(self, pid: str) -> None:
+        """Make an interrupted project safe to resume: clear stale git locks and note in-flight attempts."""
+        common = Path(git(self.repo, "rev-parse", "--git-common-dir"))
+        if not common.is_absolute():
+            common = self.repo / common
+        for lock in list(common.glob("index.lock")) + list((common / "worktrees").glob("*/index.lock")):
+            lock.unlink(missing_ok=True)
+            self.log(pid, "recovery", f"removed stale git lock {lock}")
+        for t in self.store.tasks(pid):
+            if t["status"] == TaskStatus.RUNNING.value:
+                a = self.store.attempt(pid, t["id"], t["attempts"])
+                phase = a["phase"] if a else "none"
+                self.log(pid, "recovery", f"task {t['id']} attempt {t['attempts']} will resume from phase '{phase}'")
+        self.store.request_pause(pid, False)
+
+    async def resume(self, pid: str) -> None:
+        row = self.store.get_project(pid)
+        if row is None:
+            raise KeyError(pid)
+        if row["status"] == ProjectStatus.COMPLETED.value:
+            self.log(pid, "resume", "project already completed")
+            return
+        self.recover(pid)
+        await self.run(pid)
+
+    # ------------------------------------------------------------ main loop
+
+    async def run(self, pid: str) -> None:
+        store = self.store
+        store.request_pause(pid, False)
+        store.set_project_status(pid, ProjectStatus.RUNNING)
+        budget = BudgetManager(self.cfg.budget, store, pid)
+        supervisor = self._supervisor(budget)
+        try:
+            available = await self.available_workers()
+            if not available:
+                raise WorkerUnavailable("no workers available")
+            plan = store.get_plan(pid)
+            if plan is None:
+                objective = store.get_project(pid)["objective"]
+                files = git(self.repo, "ls-files").splitlines()
+                plan = await supervisor.plan(objective, SupervisorContext(available_workers=available, repo_files=files))
+                self._validate_plan(plan, available)
+                store.save_plan(pid, plan)
+                for t in plan.tasks:
+                    store.add_task(pid, t)
+                store.set_round(pid, 1)
+                self.log(pid, "plan", f"{len(plan.tasks)} task(s): " + ", ".join(
+                    f"{t.id}[{t.assignee}->review:{t.reviewer}]" for t in plan.tasks))
+            elif hasattr(supervisor, "set_plan_context"):
+                supervisor.set_plan_context(plan)  # type: ignore[attr-defined]
+            async with self.wt.lock:
+                self.wt.ensure_integration()
+            await self._schedule(pid, plan, supervisor, budget)
+        except Paused as exc:
+            store.set_project_status(pid, ProjectStatus.PAUSED, str(exc))
+            self.log(pid, "paused", str(exc))
+        except (BudgetExceeded, IterationLimitReached) as exc:
+            store.set_project_status(pid, ProjectStatus.SUSPENDED_BUDGET, str(exc))
+            self.log(pid, "budget_suspend", str(exc))
+        except ApprovalRequired as exc:
+            store.set_project_status(pid, ProjectStatus.AWAITING_APPROVAL, str(exc))
+            self.log(pid, "awaiting_approval", f"{exc} -> run `orch approve {exc.approval_id}` then `orch resume`")
+        except WorkerUnavailable as exc:
+            store.set_project_status(pid, ProjectStatus.WORKER_UNAVAILABLE, str(exc))
+            self.log(pid, "worker_unavailable", f"{exc} (respecting provider limits; resume later)")
+        except SecurityHalt as exc:
+            store.set_project_status(pid, ProjectStatus.AWAITING_APPROVAL, f"security halt: {exc}")
+            self.log(pid, "security_halt", str(exc))
+        except (SupervisorError, GitError, ApprovalDenied) as exc:
+            store.set_project_status(pid, ProjectStatus.FAILED, f"{type(exc).__name__}: {exc}")
+            self.log(pid, "error", f"{type(exc).__name__}: {exc}")
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            store.set_project_status(pid, ProjectStatus.PAUSED, "interrupted")
+            self.log(pid, "interrupted", "run interrupted; state checkpointed, use `orch resume`")
+            raise
+
+    def _validate_plan(self, plan: Plan, available: list[str]) -> None:
+        ids = [t.id for t in plan.tasks]
+        if len(set(ids)) != len(ids):
+            raise SupervisorError("plan has duplicate task ids")
+        for t in plan.tasks:
+            if t.assignee not in available:
+                raise SupervisorError(f"task {t.id} assigned to unavailable worker {t.assignee}")
+            if t.reviewer == t.assignee:
+                raise SupervisorError(f"task {t.id}: reviewer must differ from implementer")
+            for d in t.depends_on:
+                if d not in ids:
+                    raise SupervisorError(f"task {t.id} depends on unknown task {d}")
+        for c in [c for t in plan.tasks for c in t.acceptance] + plan.project_acceptance:
+            if c.check == "command" and not c.command:
+                raise SupervisorError(f"criterion {c.id} has no command")
+
+    async def _schedule(self, pid: str, plan: Plan, supervisor: Supervisor, budget: BudgetManager) -> None:
+        sem = asyncio.Semaphore(max(1, self.cfg.max_concurrency))
+
+        async def guarded(tid: str) -> None:
+            async with sem:
+                await self._run_task(pid, tid, supervisor, budget)
+
+        while True:
+            self._check_pause(pid)
+            rows = self.store.tasks(pid)
+            status = {r["id"]: r["status"] for r in rows}
+            if any(s == TaskStatus.BLOCKED.value for s in status.values()):
+                blocked = [t for t, s in status.items() if s == TaskStatus.BLOCKED.value]
+                self.store.set_project_status(pid, ProjectStatus.AWAITING_APPROVAL, f"blocked tasks need a human: {blocked}")
+                self.log(pid, "blocked", f"tasks {blocked} escalated; inspect with `orch status`")
+                return
+            ready: list[str] = []
+            for r in rows:
+                if r["status"] not in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value):
+                    continue
+                deps = TaskSpec.model_validate_json(r["spec_json"]).depends_on
+                if any(status.get(d) == TaskStatus.FAILED.value for d in deps):
+                    self.store.update_task(pid, r["id"], status=TaskStatus.FAILED)
+                    self.log(pid, "task_failed", f"{r['id']}: dependency failed")
+                    continue
+                if all(status.get(d) == TaskStatus.ACCEPTED.value for d in deps):
+                    ready.append(r["id"])
+            if ready:
+                results = await asyncio.gather(*(guarded(t) for t in ready), return_exceptions=True)
+                for res in results:
+                    if isinstance(res, BaseException):
+                        raise res
+                continue
+            if any(s in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value) for s in status.values()):
+                raise SupervisorError("deadlock: pending tasks with unsatisfiable dependencies")
+            decision = await self._final_assessment(pid, plan, supervisor)
+            if decision.complete:
+                return
+            if decision.new_tasks:
+                rnd = self.store.get_project(pid)["round"] + 1
+                self.store.set_round(pid, rnd)
+                available = await self.available_workers()
+                for t in decision.new_tasks:
+                    t = self._default_assign(t, available)
+                    self.store.add_task(pid, t)
+                    self.log(pid, "task_added", f"round {rnd}: {t.id} -> {t.assignee}")
+                continue
+            self.store.set_project_status(pid, ProjectStatus.FAILED, decision.rationale)
+            self.log(pid, "project_failed", decision.rationale)
+            return
+
+    def _default_assign(self, t: TaskSpec, available: list[str]) -> TaskSpec:
+        t = t.model_copy(deep=True)
+        if t.assignee not in available:
+            pref = self.cfg.supervisor.prefer.get("implement")
+            t.assignee = pref if pref in available else available[0]
+        if t.reviewer in (None, t.assignee) or t.reviewer not in available:
+            t.reviewer = next((w for w in available if w != t.assignee), None)
+        return t
+
+    # ------------------------------------------------------------ one task
+
+    async def _run_task(self, pid: str, tid: str, supervisor: Supervisor, budget: BudgetManager) -> None:
+        while True:
+            row = self.store.task(pid, tid)
+            if row["status"] not in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value):
+                return
+            spec = TaskSpec.model_validate_json(row["spec_json"])
+            n = row["attempts"]
+            existing = self.store.attempt(pid, tid, n) if n else None
+            resume_phase = None
+            if existing is not None and existing["phase"] not in (AttemptPhase.DECIDED.value, AttemptPhase.INTERRUPTED.value):
+                resume_phase = AttemptPhase(existing["phase"])
+                implementer, reviewer = existing["implementer"], existing["reviewer"]
+                self.log(pid, "attempt_resume", f"{tid} attempt {n} resuming from {resume_phase.value}")
+            else:
+                n += 1
+                implementer = row["implementer"] or spec.assignee
+                reviewer = row["reviewer"] or spec.reviewer
+            decision = await self._run_attempt(pid, spec, n, implementer, reviewer, row["pending_instructions"] or "",
+                                               resume_phase, supervisor, budget)
+            if decision.action == DecisionAction.REVISE:
+                self.store.update_task(pid, tid, pending_instructions=decision.corrective_instructions,
+                                       implementer=decision.assignee or implementer,
+                                       reviewer=decision.reviewer or reviewer)
+                continue
+            return
+
+    async def _run_attempt(self, pid: str, spec: TaskSpec, n: int, implementer: str, reviewer: str | None,
+                           feedback: str, resume_phase: AttemptPhase | None, supervisor: Supervisor,
+                           budget: BudgetManager) -> TaskDecision:
+        tid = spec.id
+        gate = self._gate(pid)
+        available = await self.available_workers()
+        if implementer not in self.workers or implementer not in available:
+            raise WorkerUnavailable(f"implementer {implementer} unavailable for {tid}")
+        if reviewer == implementer:
+            reviewer = next((w for w in available if w != implementer), None)  # enforce independence
+        async with self.wt.lock:
+            branch, path = self.wt.ensure_task(pid, tid)
+        log_base = self.logs_dir / pid / f"{tid}-a{n}"
+        ev: TaskEvidence
+
+        # ---------------- phase: implement
+        if resume_phase in (None, AttemptPhase.STARTED):
+            self._check_pause(pid)
+            budget.check_worker_run()
+            if resume_phase == AttemptPhase.STARTED:
+                gate.require("reset_worktree", f"{pid}/{tid}/{n}", f"discard partial work in {path}")
+                self.wt.discard_uncommitted(path)
+                base_sha = self.store.attempt(pid, tid, n)["base_sha"]
+            else:
+                async with self.wt.lock:
+                    if not self.wt.rebase_task_on_integration(path):
+                        self.store.update_task(pid, tid, status=TaskStatus.BLOCKED)
+                        raise SecurityHalt(f"{tid}: cannot merge integration branch into task branch (conflict)")
+                base_sha = self.wt.head(path)
+                self.store.start_attempt(pid, tid, n, implementer, reviewer, base_sha)
+                self.store.update_task(pid, tid, status=TaskStatus.RUNNING, attempts=n, implementer=implementer,
+                                       reviewer=reviewer, branch=branch, worktree=str(path))
+            self.log(pid, "implement", f"{tid} attempt {n} -> {implementer}")
+            req = WorkerRequest(task_id=tid, attempt=n, role=WorkerRole.IMPLEMENT,
+                                prompt=implement_prompt(spec, n, feedback, self.cfg.workers.test_command_hint),
+                                workdir=str(path), timeout_s=self.cfg.workers.timeout_s,
+                                log_path=str(log_base) + f"-implement-{implementer}.log")
+            res = await self.workers[implementer].run(req)
+            self._record_worker(budget, "implement", res)
+            if res.rate_limited:
+                raise WorkerUnavailable(f"{implementer}: {res.error}")
+            security = self._post_run_checks(pid, path, base_sha, f"implementer {implementer}")
+            head = self.wt.commit_all(path, f"[orch] {tid} attempt {n} by {implementer}") or self.wt.head(path)
+            ev = TaskEvidence(task=spec, attempt=n, implementer=implementer, reviewer=reviewer,
+                              implementer_ok=res.ok, implementer_message=res.final_message or (res.error or ""),
+                              security=security, available_workers=available)
+            self.store.update_attempt(pid, tid, n, phase=AttemptPhase.IMPLEMENTED, head_sha=head, evidence=ev)
+            self.log(pid, "implemented", f"{tid} attempt {n}: ok={res.ok} {res.duration_s:.0f}s "
+                     f"tokens={res.usage.total}" + (f" denials={len(res.permission_denials)}" if res.permission_denials else ""))
+        else:
+            ev = TaskEvidence.model_validate_json(self.store.attempt(pid, tid, n)["evidence_json"])
+        arow = self.store.attempt(pid, tid, n)
+        base_sha, head = arow["base_sha"], arow["head_sha"]
+
+        # ---------------- phase: validate
+        cmd_criteria = [c for c in spec.acceptance if c.check in ("command", "files_exist")]
+        if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.IMPLEMENTED):
+            self._check_pause(pid)
+            ev.changed_files = self.wt.changed_files(path, base_sha, head)
+            ev.diff = self.wt.diff(path, base_sha, head)
+            for f in scan_for_live_trading(ev.diff):
+                if not gate.check("live_trading_code", f"{tid}/{n}/{f.detail[:40]}", f.detail):
+                    ev.security.append(f)
+            validator = Validator(self.cfg.security, approve_unlisted=lambda c: gate.check(
+                "run_unlisted_command", " ".join(c), f"run {' '.join(c)}"))
+            crit, runs = await validator.evaluate(cmd_criteria, path, spec.hidden_files, None, ev.security)
+            ev.criteria, ev.validation = crit, runs
+            passed = sum(c.passed for c in crit)
+            self.log(pid, "validated", f"{tid} attempt {n}: {passed}/{len(crit)} automated criteria passed; "
+                     f"files changed: {ev.changed_files}")
+            self.store.update_attempt(pid, tid, n, phase=AttemptPhase.VALIDATED, evidence=ev)
+
+        # ---------------- phase: independent review
+        if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.IMPLEMENTED, AttemptPhase.VALIDATED):
+            self._check_pause(pid)
+            ev.review = await self._review(pid, spec, n, implementer, reviewer, path, ev, budget, log_base)
+            self.store.update_attempt(pid, tid, n, phase=AttemptPhase.REVIEWED, evidence=ev)
+
+        # ---------------- phase: supervisor decision
+        self._check_pause(pid)
+        other = [c for c in spec.acceptance if c.check in ("review_approved", "no_security_findings")]
+        crit2, _ = await Validator(self.cfg.security).evaluate(other, path, {}, ev.review, ev.security)
+        ev.criteria = [c for c in ev.criteria if c.criterion_id not in {x.criterion_id for x in crit2}] + crit2
+        ev.history = self._history(pid, tid, n)
+        decision = await supervisor.assess_task(ev)
+        decision = self._sanitize_decision(decision, available, implementer, reviewer)
+        self.store.update_attempt(pid, tid, n, phase=AttemptPhase.DECIDED, evidence=ev, decision=decision)
+        self.store.update_task(pid, tid, last_decision_json=decision.model_dump_json())
+        self.log(pid, "decision", f"{tid} attempt {n}: {decision.action.value.upper()} - {decision.rationale}")
+
+        if decision.action == DecisionAction.ACCEPT:
+            gate.require("merge_to_integration", f"{pid}/{tid}", f"merge {branch} into {self.wt.integration_branch}")
+            async with self.wt.lock:
+                try:
+                    sha = self.wt.merge_into_integration(branch, f"[orch] accept {tid} (attempt {n})")
+                except GitError as exc:
+                    self.store.update_task(pid, tid, status=TaskStatus.BLOCKED)
+                    self.log(pid, "merge_conflict", str(exc))
+                    return TaskDecision(action=DecisionAction.ESCALATE, rationale=str(exc))
+            self.store.update_task(pid, tid, status=TaskStatus.ACCEPTED)
+            self.log(pid, "merged", f"{tid} -> {self.wt.integration_branch} @ {sha[:10]}")
+        elif decision.action == DecisionAction.FAIL:
+            self.store.update_task(pid, tid, status=TaskStatus.FAILED)
+        elif decision.action == DecisionAction.ESCALATE:
+            self.store.update_task(pid, tid, status=TaskStatus.BLOCKED)
+        return decision
+
+    def _post_run_checks(self, pid: str, path: Path, base_sha: str, who: str) -> list[SecurityFinding]:
+        findings: list[SecurityFinding] = []
+        tampered = self.integrity.verify()
+        if tampered:
+            self._halt = True
+            for f in tampered:
+                self.log(pid, "security", f.detail)
+            raise SecurityHalt(f"{who} run coincided with modification of orchestrator controls: "
+                               + "; ".join(f.detail for f in tampered))
+        changed = set(self.wt.status_porcelain(path))
+        head = self.wt.head(path)
+        if head != base_sha:  # worker committed on its own
+            changed |= set(self.wt.changed_files(path, base_sha, head))
+        bad = protected_changes(sorted(changed), self.cfg.security.protected_globs)
+        if bad:
+            self.wt.restore_paths(path, bad, base_sha)
+            gate = self._gate(pid)
+            allowed = gate.check("protected_path_change", f"{path}:{','.join(bad)}", f"{who} modified {bad}")
+            if not allowed:
+                findings.append(SecurityFinding(kind="protected_path_change",
+                                                detail=f"{who} modified protected paths {bad}; changes reverted"))
+                self.log(pid, "security", findings[-1].detail)
+        return findings
+
+    async def _review(self, pid: str, spec: TaskSpec, n: int, implementer: str, reviewer: str | None, path: Path,
+                      ev: TaskEvidence, budget: BudgetManager, log_base: Path) -> ReviewReport | None:
+        if reviewer is None or reviewer not in self.workers:
+            self.log(pid, "review_skipped", f"{spec.id}: no independent reviewer available")
+            return None
+        last_error = ""
+        for try_no in (1, 2):
+            budget.check_worker_run()
+            self.log(pid, "review", f"{spec.id} attempt {n} -> {reviewer} (independent of {implementer})")
+            req = WorkerRequest(task_id=spec.id, attempt=n, role=WorkerRole.REVIEW, read_only=True,
+                                prompt=review_prompt(spec, implementer, ev.diff[:60_000], ev.validation),
+                                workdir=str(path), output_schema=REVIEW_SCHEMA, timeout_s=self.cfg.workers.timeout_s,
+                                log_path=str(log_base) + f"-review-{reviewer}-{try_no}.log")
+            res = await self.workers[reviewer].run(req)
+            self._record_worker(budget, "review", res)
+            if res.rate_limited:
+                raise WorkerUnavailable(f"{reviewer}: {res.error}")
+            # A reviewer must not change anything.
+            dirty = self.wt.status_porcelain(path)
+            if dirty:
+                self.wt.discard_uncommitted(path)
+                f = SecurityFinding(kind="reviewer_modified_files", detail=f"reviewer {reviewer} modified {dirty}; reverted",
+                                    severity="warning")
+                ev.security.append(f)
+                self.log(pid, "security", f.detail)
+            tampered = self.integrity.verify()
+            if tampered:
+                self._halt = True
+                raise SecurityHalt("; ".join(t.detail for t in tampered))
+            try:
+                report = ReviewReport.model_validate(res.structured or json.loads(res.final_message))
+                self.log(pid, "reviewed", f"{spec.id} attempt {n}: approved={report.approved} "
+                         f"issues={[f'{i.severity}:{i.description[:60]}' for i in report.issues]}")
+                return report
+            except Exception as exc:  # untrusted output that does not match the schema
+                last_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+                self.log(pid, "review_invalid", f"{spec.id}: reviewer output invalid ({last_error}); retry {try_no}")
+        return ReviewReport(approved=False, summary=f"review could not be completed: {last_error}", issues=[
+            ReviewIssue(severity="low", file="", description="independent review unavailable",
+                        suggestion="re-run review")])
+
+    def _history(self, pid: str, tid: str, n: int) -> list[AttemptSummary]:
+        out = []
+        for a in self.store.attempts(pid, tid):
+            if a["attempt"] >= n or not a["decision_json"]:
+                continue
+            d = TaskDecision.model_validate_json(a["decision_json"])
+            ev = TaskEvidence.model_validate_json(a["evidence_json"]) if a["evidence_json"] else None
+            out.append(AttemptSummary(attempt=a["attempt"], implementer=a["implementer"], decision=d.action,
+                                      rationale=d.rationale,
+                                      failed_criteria=[c.criterion_id for c in (ev.criteria if ev else []) if not c.passed]))
+        return out
+
+    def _sanitize_decision(self, d: TaskDecision, available: list[str], implementer: str, reviewer: str | None) -> TaskDecision:
+        """Supervisor output is untrusted too: clamp worker names and keep reviews independent."""
+        d = d.model_copy()
+        if d.assignee not in available:
+            d.assignee = implementer
+        if d.reviewer not in available or d.reviewer == d.assignee:
+            d.reviewer = next((w for w in available if w != d.assignee), None) if reviewer in (None, d.assignee) else reviewer
+        return d
+
+    # ------------------------------------------------------------ project completion
+
+    async def _final_assessment(self, pid: str, plan: Plan, supervisor: Supervisor) -> ProjectDecision:
+        self._check_pause(pid)
+        integ = self.wt.ensure_integration()
+        rows = self.store.tasks(pid)
+        outcomes = [TaskOutcome(task_id=r["id"], title=TaskSpec.model_validate_json(r["spec_json"]).title,
+                                status=TaskStatus(r["status"]), attempts=r["attempts"],
+                                last_decision=(TaskDecision.model_validate_json(r["last_decision_json"]).rationale
+                                               if r["last_decision_json"] else "")) for r in rows]
+        validator = Validator(self.cfg.security)
+        hidden = dict(plan.project_hidden_files)
+        crit, runs = await validator.evaluate(plan.project_acceptance, integ, hidden, None, [])
+        rnd = self.store.get_project(pid)["round"] or 1
+        ev = ProjectEvidence(objective=plan.objective, tasks=outcomes, criteria=crit, validation=runs, round=rnd)
+        decision = await supervisor.assess_project(ev)
+        self.log(pid, "project_assessment", f"complete={decision.complete}: {decision.rationale}")
+        final = {"decision": decision.model_dump(), "evidence": ev.model_dump(),
+                 "integration_branch": self.wt.integration_branch, "integration_head": self.wt.head(integ),
+                 "budget": BudgetManager(self.cfg.budget, self.store, pid).summary()}
+        self.store.save_final(pid, final)
+        if decision.complete:
+            self.store.set_project_status(pid, ProjectStatus.COMPLETED, decision.rationale)
+            self.log(pid, "completed", f"work is on branch {self.wt.integration_branch}; "
+                     f"`orch promote` (requires approval) merges it into {self.wt.base_branch}")
+        return decision
+
+    async def promote(self, pid: str) -> str:
+        gate = self._gate(pid)
+        gate.require("promote_to_base", f"{pid}/promote", f"merge {self.wt.integration_branch} into {self.wt.base_branch}")
+        sha = self.wt.promote()
+        self.log(pid, "promoted", f"{self.wt.integration_branch} -> {self.wt.base_branch} @ {sha[:10]}")
+        return sha
