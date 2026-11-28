@@ -1,0 +1,45 @@
+{
+  "commit": "47b1397",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "Found exploitable isolation and acceptance-test bypasses, plus process-cleanup and recovery defects. No files were modified. Full tests were not run: pydantic is unavailable. A dependency-isolated probe of the subprocess runner confirmed that a detached descendant survives successful cleanup.",
+  "issues": [
+    {
+      "severity": "critical",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.run_command and Validator._run_hidden execute worker-controlled Python with the orchestrator user's filesystem and network privileges. A submitted conftest.py or imported implementation can modify .orch/state.db, approvals, budget records, other worktrees, and user files, or read credential files and make network requests. Environment scrubbing and process-group/job containment do not restrict those capabilities. This acknowledged README limitation remains exploitable.",
+      "suggestion": "Run submissions in an OS sandbox with no credentials, network, orchestrator state, shared git metadata, or writable host mounts. Apply equivalent containment to Claude's allowed pytest commands."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py",
+      "description": "Validator._run_hidden trusts a JUnit report produced by the same process that imports the untrusted submission. An implementation can read the injected hidden tests, obtain the report path from --junitxml in sys.argv, write passing testcase entries for the expected names, and call os._exit(0). verify_hidden's before/after hashes still match because the hidden files were never changed. Consequently, incorrect code can satisfy hidden acceptance without executing its assertions.",
+      "suggestion": "Keep acceptance assertions and result reporting in a trusted process outside the submission's execution boundary; exercise untrusted implementations through a constrained interface. Filesystem isolation alone does not authenticate a report generated inside the submission process."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/workers/base.py",
+      "description": "run_process.finish and _kill_group only kill the original POSIX process group and then report cleanup success. A descendant launched with start_new_session=True and detached standard streams survives. A probe against the runner returned exit code 0 while that descendant remained alive. The WSL _KILLER in orchestrator/workers/wsl.py has the same group-only limitation. Surviving processes can continue modifying accessible files during validation, parallel tasks, and resume.",
+      "suggestion": "Use a containment mechanism that descendants cannot leave, such as a controlled cgroup/container, and verify it is empty before deleting recovery records. Add a regression test whose descendant actually creates a new session."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator.run/start acquire the repository lease but do not reap orphan processes; only resume does. After a POSIX or WSL orchestrator crash, the lease is released while a recorded worker or validation process can remain alive. Starting a new project can therefore operate on the shared repository and integration branch concurrently with that old process. A different configured state_dir also prevents resume from discovering the previous directory's process records.",
+      "suggestion": "Store recovery records at repository scope and perform orphan reconciliation under the repository lease before every execution entry point, including starting a new project."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._review records worker usage before persisting the review result, which happens later in _run_attempt. A crash or exception during reviewer cleanup, integrity verification, parsing, or the subsequent checkpoint leaves the attempt VALIDATED with an already-counted completed review. Resume reruns the reviewer, consuming another run slot and potentially exhausting the budget. Existing WORKED checkpoint protection covers implementation only.",
+      "suggestion": "Persist the raw completed review result and its usage atomically before cleanup and parsing, then resume those operations from that checkpoint without invoking the reviewer again."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/base.py",
+      "description": "run_process buffers all stdout and stderr through communicate() before any output cap is applied. A worker or submitted test can print continuously until the orchestrator exhausts memory. sanitize_output and max_output_chars only truncate after collection, so they do not enforce the advertised size boundary and cannot prevent a crash.",
+      "suggestion": "Read output incrementally with bounded buffers and an enforced byte limit; terminate and checkpoint runs that exceed it. Bound final-message file reads as well."
+    }
+  ],
+  "valid": true
+}

@@ -102,3 +102,18 @@ race windows in the same areas.
 | V7 | medium | Worker usage is recorded before the WORKED checkpoint, so a crash in between re-runs a completed (charged) worker. | **Fixed.** Usage and the WORKED checkpoint are written in one SQLite transaction (`StateStore.transaction`). Test: `test_usage_and_worked_checkpoint_commit_together`. |
 | V8 | medium | An interrupted live supervisor request is released from the budget without being recorded, so repeated resumes could overspend. | Persist reservations before sending; treat unresolved requests as spent. |
 | V9 | medium | The lease lives in the configurable `state_dir`, so two configs with different state dirs don't exclude each other. | **Fixed.** The lease is `<git common dir>/orchestrator-run.lock`, shared by every checkout and state dir of the repository. Test: `test_lease_shared_across_state_dirs`. |
+
+## Sixth audit of `47b1397`
+
+Same auditor, prompt and method (117 s, worktree unchanged). Raw report: [`audit-codex-47b1397.json`](audit-codex-47b1397.json).
+**Verdict: not approved.** 1 critical, 3 high and 2 medium findings (down from 9). None of the round-5 fixes was
+reported as broken. Status: **recorded.** S1–S3 are addressed by the sandbox milestone ([SANDBOX_PLAN.md](SANDBOX_PLAN.md)).
+
+| # | Sev | Finding | Plan |
+|---|-----|---------|------|
+| S1 | critical | Validation and Claude's allowed pytest commands execute submission code on the host. | Sandbox milestone (M1/M2). |
+| S2 | high | The in-process JUnit verdict can be forged. | Sandbox milestone (M3: trusted verdict outside the submission's process). |
+| S3 | high | Descendants that call `setsid()` escape POSIX/WSL group cleanup (Codex reports reproducing this with a probe). | Sandbox milestone (M1: cgroup/container boundary, verified empty). |
+| S4 | high | **New:** orphans are reaped only on `resume`, not on `run`/`start`, and process records are scoped to `state_dir`. | Quick fix, scheduled as M0 (before the sandbox work). |
+| S5 | medium | A completed review isn't checkpointed before its post-checks, so a crash re-runs the reviewer (open since T10). | M0. |
+| S6 | medium | Worker and test output is buffered without a bound (open since R12/T11). | M0. |
