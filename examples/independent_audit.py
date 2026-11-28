@@ -48,7 +48,9 @@ async def main(worker_name: str, out: Path | None, prompt_file: Path | None = No
     if not ok:
         return 2
     wt = Path(tempfile.mkdtemp(prefix="orch-audit-")).resolve() / "src"
-    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(wt), "HEAD"], cwd=ROOT, check=True)
+    # autocrlf=false: byte-identical LF checkout, so Linux git (Codex) sees a clean tree, not every file "modified"
+    subprocess.run(["git", "-c", "core.autocrlf=false", "worktree", "add", "-q", "--detach", str(wt), "HEAD"], cwd=ROOT,
+                   check=True)
     try:
         head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
         res = await worker.run(WorkerRequest(task_id="audit", attempt=1, role=WorkerRole.REVIEW, read_only=True,
