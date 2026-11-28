@@ -134,7 +134,11 @@ async def reap_orphans(proc_dir: Path, env: dict[str, str]) -> list[str]:
             rec.unlink(missing_ok=True)
             continue
         if data.get("kill_argv"):
-            await run_process(data["kill_argv"], cwd=".", env=env, timeout_s=60)
+            kr = await run_process(data["kill_argv"], cwd=".", env=env, timeout_s=60)
+            if kr.returncode != 0:
+                done.append(f"KILL FAILED for {data.get('label')} (rc={kr.returncode}): {kr.stdout[-200:]} "
+                            f"{kr.stderr[-200:]}; record kept")
+                continue  # keep the record: recovery must not forget a process it could not stop
             done.append(f"ran kill command for {data.get('label')}")
         if os.name != "nt" and data.get("pgid"):  # pragma: no cover - posix
             try:
@@ -160,6 +164,7 @@ async def run_process(
     proc_record: Path | None = None,
     kill_argv: list[str] | None = None,
     label: str = "",
+    require_containment: bool = False,
 ) -> ProcResult:
     """Run a child process without a shell; capture output; kill the whole tree on timeout/cancel."""
     start = time.monotonic()
@@ -176,6 +181,11 @@ async def run_process(
         **kwargs,
     )
     contained = _contain(proc.pid)
+    if require_containment and not contained:
+        _kill_tree(proc.pid)
+        await proc.communicate()
+        raise WorkerUnavailable("could not place child process in the kill-on-close job object; refusing to run "
+                                "uncontained (fail closed)")
     if proc_record is not None:
         _write_record(proc_record, {"pid": proc.pid, "pgid": proc.pid if os.name != "nt" else None,
                                     "contained": contained, "kill_argv": kill_argv, "label": label,

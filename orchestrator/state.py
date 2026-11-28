@@ -90,6 +90,11 @@ CREATE TABLE IF NOT EXISTS ledger (
     simulated INTEGER DEFAULT 0,
     note TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS control_hashes (
+    path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    trusted TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS approvals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id TEXT,
@@ -294,6 +299,23 @@ class StateStore:
         return self._exec(
             "SELECT COUNT(*) FROM ledger WHERE project_id=? AND source LIKE ?", (pid, source_prefix + "%")
         ).fetchone()[0]
+
+    # ------------------------------------------------------------ trusted controls
+
+    def control_baseline(self) -> dict[str, str]:
+        return {r["path"]: r["sha256"] for r in self._exec("SELECT path, sha256 FROM control_hashes")}
+
+    def set_control_baseline(self, hashes: dict[str, str]) -> None:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute("DELETE FROM control_hashes")
+            now = utcnow()
+            self.conn.executemany("INSERT INTO control_hashes (path, sha256, trusted) VALUES (?,?,?)",
+                                  [(p, h, now) for p, h in hashes.items()])
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
 
     # ------------------------------------------------------------ approvals
 

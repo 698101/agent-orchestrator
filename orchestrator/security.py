@@ -131,10 +131,17 @@ def scan_for_live_trading(diff_text: str) -> list[SecurityFinding]:
 class IntegrityMonitor:
     """Hashes orchestrator code, config and budget/state controls; detects tampering."""
 
-    def __init__(self, paths: Iterable[str | Path], exclude_suffixes: tuple[str, ...] = (".db", "-wal", "-shm", ".log", ".pyc")):
+    def __init__(self, paths: Iterable[str | Path], exclude_suffixes: tuple[str, ...] = (".db", "-wal", "-shm", ".log", ".pyc"),
+                 baseline: dict[str, str] | None = None):
         self.paths = [Path(p) for p in paths]
         self.exclude = exclude_suffixes
-        self.baseline = self._snapshot()
+        self.current = self._snapshot()
+        # A persisted, human-trusted baseline wins over whatever is on disk now.
+        self.baseline = dict(baseline) if baseline else dict(self.current)
+
+    def drift(self) -> list[str]:
+        """Paths whose current content differs from the trusted baseline (at construction time)."""
+        return sorted(p for p in set(self.baseline) | set(self.current) if self.baseline.get(p) != self.current.get(p))
 
     def _files(self) -> list[Path]:
         out: list[Path] = []

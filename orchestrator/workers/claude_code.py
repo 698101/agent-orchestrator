@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 
 from ..config import ClaudeWorkerConfig, SecurityConfig
@@ -76,7 +77,8 @@ class ClaudeCodeWorker(Worker):
         if req.proc_dir:
             import uuid
             from pathlib import Path
-            extra = {"proc_record": Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", "label": f"claude {req.task_id}"}
+            extra = {"proc_record": Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", "label": f"claude {req.task_id}",
+                     "require_containment": os.name == "nt"}
         proc = await run_process(argv, cwd=req.workdir, env=env, stdin_text=req.prompt,
                                  timeout_s=req.timeout_s, log_path=req.log_path, **extra)
         combined = proc.stdout + "\n" + proc.stderr

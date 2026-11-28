@@ -9,6 +9,7 @@ Two runtimes:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import uuid
@@ -163,7 +164,8 @@ class CodexWorker(Worker):
         extra: dict = {"on_kill": on_kill} if on_kill else {}
         if req.proc_dir:
             extra.update(proc_record=Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", label=f"codex {req.task_id}",
-                         kill_argv=kill_argv if self.wsl is not None else None)
+                         kill_argv=kill_argv if self.wsl is not None else None,
+                         require_containment=os.name == "nt")
         proc = await run_process(argv, cwd=req.workdir, env=build_worker_env(self.sec), stdin_text=req.prompt,
                                  timeout_s=timeout, log_path=req.log_path, **extra)
         usage = TokenUsage()

@@ -198,6 +198,24 @@ def cmd_promote(args) -> None:
     print(asyncio.run(orch.promote(pid)))
 
 
+def cmd_trust_controls(args) -> None:
+    """Human reconciliation after orchestrator code/config/profile changed (or a tampering halt)."""
+    orch = _orch(args)
+    drift = orch.control_drift
+    if not drift:
+        print("controls match the trusted baseline; nothing to do")
+        return
+    print("These orchestrator controls differ from the trusted baseline:")
+    for path in drift:
+        print(f"  {path}")
+    print("Review the changes (e.g. `git diff`, and the config/profile files) before trusting them.")
+    if not args.yes:
+        if not sys.stdin.isatty() or input("Trust the current versions? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("not trusted; projects stay halted")
+    orch.trust_controls()
+    print("baseline updated; `orch resume` may continue")
+
+
 def cmd_demo(args) -> None:
     from .demo import run_demo
     workdir = args.workdir or str(Path(__file__).resolve().parent.parent / "demo-runs" / ("live" if args.live else "offline"))
@@ -234,6 +252,9 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("budget", help="show the cost/token ledger"); repo_args(p); p.set_defaults(fn=cmd_budget)
     p = sub.add_parser("promote", help="merge the integration branch into the base branch (approval required)")
     repo_args(p); p.add_argument("--no-interactive", action="store_true"); p.set_defaults(fn=cmd_promote)
+    p = sub.add_parser("trust-controls", help="re-trust orchestrator code/config after reviewing changes")
+    repo_args(p, False); p.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    p.set_defaults(fn=cmd_trust_controls)
     p = sub.add_parser("demo", help="run the end-to-end demo on the sample project")
     p.add_argument("--live", action="store_true", help="use the real Codex and Claude Code CLIs")
     p.add_argument("--workdir", default=None); p.set_defaults(fn=cmd_demo)

@@ -47,19 +47,19 @@ below. Tests are in `tests/test_reaudit_fixes.py`.
 ## Third audit of `94be992`
 
 Same auditor, prompt and method (136 s, worktree unchanged). Raw report: [`audit-codex-94be992.json`](audit-codex-94be992.json).
-**Verdict: not approved.** 1 critical, 5 high and 5 medium findings. Status: **recorded, not yet fixed.** No earlier fix
-was reported as broken. The new findings go deeper into the same areas.
+**Verdict: not approved.** 1 critical, 5 high and 5 medium findings. The highs and the WSL kill bug are fixed below.
+Tests are in `tests/test_audit3_fixes.py`.
 
-| # | Sev | Finding | Checked |
-|---|-----|---------|---------|
-| T1 | critical | Validation (and pytest run by workers) executes worker code on the host. Same open item as #1/R2. | Known |
-| T2 | high | Ordinary validation runs with the hidden files injected in the same checkout, so submission code could rewrite them before `verify_hidden` runs. Name matching then doesn't prove the original assertions ran. | Confirmed (same checkout, no content check) |
-| T3 | high | The integrity baseline is re-created on every start, so a config tampered with before a security halt becomes trusted on `resume`. | Confirmed (`IntegrityMonitor` baseline is in memory) |
-| T4 | high | Criterion ids aren't unique or reserved. A supervisor criterion named `hidden-acceptance`, or a duplicate id, can overwrite a failed result. | Confirmed (merge by `criterion_id`) |
-| T5 | high | Exhausted reviewer retries produce a low-severity report, so acceptance without a valid independent review is possible. The reviewer's `res.ok` isn't checked. | Confirmed (re-raised from medium R9) |
-| T6 | high | Validation processes have no process records. On POSIX they survive a crash, and Windows continues if job containment fails. | Confirmed |
-| T7 | medium | The WSL killer's `kill -KILL -- "-$p"` fails under dash (`/bin/sh`), so the process-group SIGKILL never happens. | **Reproduced:** exit code 2 under dash. TERM via `timeout` still works, which is why the cancel test passed. |
-| T8 | medium | Corrective-round tasks aren't inserted atomically (open R10). | Known |
-| T9 | medium | Supervisor-call slots aren't reserved (open R11). | Known |
-| T10 | medium | No checkpoint after the reviewer finishes, so a crash during review checks re-runs the review. | Confirmed |
-| T11 | medium | Worker output is unbounded (open R12). | Known |
+| # | Sev | Finding | Disposition |
+|---|-----|---------|-------------|
+| T1 | critical | Validation (and pytest run by workers) executes worker code on the host. | **Open** (same as #1/R2). It needs an OS sandbox. |
+| T2 | high | Ordinary validation ran with the hidden files injected in the same checkout, so submission code could rewrite them before `verify_hidden`. Name matching then doesn't prove the original assertions ran. | **Fixed.** Ordinary validation runs in its own scratch checkout and **never** receives hidden files (`evaluate` refuses them). Hidden tests run in a second, fresh checkout of the same commit. They're written as exact bytes, and their SHA-256 is checked against the supervisor's originals immediately before and after the run. A rewrite during the run invalidates the result. Tests: `test_submission_rewriting_hidden_tests_at_import_is_detected`, `test_ordinary_validation_never_receives_hidden_files`. |
+| T3 | high | The integrity baseline was rebuilt on every start, so a tampered config became trusted on `resume`. | **Fixed.** Trusted control hashes are persisted in `state.db` (`control_hashes`) the first time a state directory is used. Every later start compares against them. Any drift halts projects (`awaiting_approval`, "controls changed since last trusted") and blocks `promote` until a human runs `orch trust-controls`, which shows the changed files and asks for confirmation. Tests: `test_tampered_control_is_not_trusted_on_resume`, `test_trust_controls_updates_baseline`. |
+| T4 | high | Criterion ids weren't unique or reserved, so a criterion named `hidden-acceptance` or a duplicate could overwrite a failed result. | **Fixed.** Ids must be unique per task and per project, and `hidden-acceptance` is reserved (for initial plans and added tasks). Merging review/security results never replaces a reserved id. Test: `test_criterion_id_rules` (reserved, duplicate, project duplicate). |
+| T5 | high | Exhausted reviewer retries produced a low-severity report, and the reviewer's `res.ok` wasn't checked. | **Fixed.** A failed reviewer run counts as invalid. Exhausted retries produce `valid=False` plus a high-severity issue. `_enforce_invariants` requires a reviewer, a valid review and `approved=True` before any ACCEPT. A missing reviewer or invalid review escalates to a human instead of re-implementing. Tests: `test_no_acceptance_without_a_valid_review` (with a supervisor that accepts everything), `test_every_accepted_attempt_had_a_valid_approving_review`. |
+| T6 | high | Validation processes had no process records and continued if job containment failed. | **Fixed.** Validation and hidden-acceptance runs write durable process records (reaped on resume before scratch checkouts are pruned). On Windows, every engine-launched child (validation, Claude, Codex/WSL) must be inside the kill-on-close job, otherwise it is killed and the run fails closed (`worker_unavailable`). Verified live: `wsl.exe` and `claude.exe` launch fine when contained. Tests: `test_validation_processes_are_recorded_and_contained`, `test_fail_closed_when_containment_unavailable`. |
+| T7 | medium | The WSL killer used dash's builtin `kill -- -PGID`, which fails ("Illegal number"), so the group SIGKILL never happened. | **Fixed.** It uses procps `/bin/kill` (falling back to `/usr/bin/kill`), sends TERM, waits, sends SIGKILL to the group, then **verifies** the group is gone and exits 1 if not. `reap_orphans` keeps the process record when the kill fails. Verified live: a TERM-ignoring process group (3 processes) went to 0 and the killer returned 0. Test: `test_failed_kill_keeps_process_record`, plus the updated `test_kill_command_targets_process_group`. |
+| T8–T11 | medium | Corrective-round atomicity, supervisor-call slot reservation, review-result checkpoint, unbounded output. | **Not yet fixed.** |
+
+Also fixed while tracing: when a dependency failed, the scheduler raised a false "deadlock" error instead of
+finishing with the remaining tasks failed.

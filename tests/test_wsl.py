@@ -65,7 +65,8 @@ def test_command_isolates_env_and_wraps_timeout_and_pidfile():
 def test_kill_command_targets_process_group():
     k = WslRuntime(WSL).kill_command("/mnt/c/t/x.pid")
     assert k[:5] == ["wsl.exe", "-d", "Ubuntu", "-u", "boss1000"] and k[-1] == "/mnt/c/t/x.pid"
-    assert 'kill -KILL -- "-$p"' in k[-2]
+    # procps kill with group syntax (dash's builtin rejects `-- -PGID`), and the group is verified gone
+    assert '"$K" -KILL -- "-$p"' in k[-2] and 'K=/bin/kill' in k[-2] and 'still alive' in k[-2]
 
 
 @pytest.fixture

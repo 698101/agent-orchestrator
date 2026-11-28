@@ -24,7 +24,7 @@ CLIs on your existing subscriptions.
 
 ```powershell
 cd agent-orchestrator
-py -m pytest -q                       # 76 offline tests (fake workers, simulated supervisor)
+py -m pytest -q                       # 89 offline tests (fake workers, simulated supervisor)
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
 py examples/verify_workers.py         # live: each worker does a tiny implement + read-only review
 py -m orchestrator demo               # offline end-to-end demo (deterministic scripted workers)
@@ -42,7 +42,8 @@ py -m orchestrator pause  --repo C:\path\to\repo          # from another termina
 py -m orchestrator resume --repo C:\path\to\repo
 py -m orchestrator approvals / approve <id> / deny <id> --repo ...
 py -m orchestrator budget --repo C:\path\to\repo          # per-call token/cost ledger
-py -m orchestrator promote --repo C:\path\to\repo         # merge orch/integration into your branch (approval required)
+py -m orchestrator promote --repo C:\path\to\repo         # merge the assessed integration commit into your branch (approval required)
+py -m orchestrator trust-controls --repo C:\path\to\repo  # after reviewing changed orchestrator code/config, re-trust them
 ```
 
 ## Architecture
@@ -209,7 +210,7 @@ Codex audits the orchestrator read-only (`py examples/independent_audit.py codex
 
 ## Tests
 
-`py -m pytest -q` runs 76 tests (1 skipped on Windows without symlink permission) with no network and no CLIs. They cover:
+`py -m pytest -q` runs 89 tests (1 skipped on Windows without symlink permission) with no network and no CLIs. They cover:
 
 - the full correction loop
 - real concurrency

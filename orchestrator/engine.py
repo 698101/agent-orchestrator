@@ -50,7 +50,7 @@ from .security import (
 )
 from .state import StateStore
 from .supervisor import Supervisor, SupervisorError, build_supervisor
-from .validation import Validator
+from .validation import HIDDEN_CRITERION, Validator
 from .workers.base import Worker, WorkerUnavailable, reap_orphans
 from .worktree import GitError, WorktreeManager, git, safe_relpath
 from .security import build_worker_env
@@ -60,6 +60,7 @@ EXCLUDES = [".orch/", "__pycache__/", ".pytest_cache/", "*.pyc"]
 # Task ids become branch names, directory names and log file names: keep them to a strict grammar.
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 STALE_LOCK_S = 120
+RESERVED_CRITERIA = {HIDDEN_CRITERION}
 
 
 def git_ok(cwd: Path, *args: str) -> bool:
@@ -104,7 +105,13 @@ class Orchestrator:
         protected = [PACKAGE_DIR] + ([Path(config_path)] if config_path else [])
         if LOCAL_PROFILE.exists():
             protected.append(LOCAL_PROFILE)  # machine profile (worker runtimes) is a control too
-        self.integrity = IntegrityMonitor(protected)
+        trusted = self.store.control_baseline()
+        self.integrity = IntegrityMonitor(protected, baseline=trusted or None)
+        if not trusted:
+            self.store.set_control_baseline(self.integrity.current)  # first use of this state dir: trust as-is
+        # Controls (orchestrator code, config, machine profile) changed since a human last trusted them: nothing
+        # runs until `orch trust-controls` reconciles. A worker's tampering can never become the new baseline.
+        self.control_drift = self.integrity.drift()
         self._available: list[str] | None = None
         self._halt = False
 
@@ -227,8 +234,23 @@ class Orchestrator:
         finally:
             lease.release()
 
+    def trust_controls(self) -> list[str]:
+        """Human reconciliation: accept the current orchestrator controls as the trusted baseline."""
+        changed = self.integrity.drift()
+        self.store.set_control_baseline(self.integrity.current)
+        self.integrity.baseline = dict(self.integrity.current)
+        self.control_drift = []
+        self.store.log_event(None, "controls_trusted", f"control baseline re-trusted; changed: {changed}")
+        return changed
+
     async def _run(self, pid: str) -> None:
         store = self.store
+        if self.control_drift:
+            store.set_project_status(pid, ProjectStatus.AWAITING_APPROVAL,
+                                     f"security halt: orchestrator controls changed since last trusted: {self.control_drift}")
+            self.log(pid, "security_halt", f"controls changed since last trusted {self.control_drift}; review them, "
+                     "then run `orch trust-controls`")
+            return
         store.request_pause(pid, False)
         store.set_project_status(pid, ProjectStatus.RUNNING)
         budget = BudgetManager(self.cfg.budget, store, pid)
@@ -293,9 +315,21 @@ class Orchestrator:
                 safe_relpath(rel)
             except PermissionError as exc:
                 raise SupervisorError(f"unsafe hidden file path: {exc}") from None
+        for t in plan.tasks:
+            self._check_criteria(t.id, t.acceptance)
+        self._check_criteria("project", plan.project_acceptance)
         for c in [c for t in plan.tasks for c in t.acceptance] + plan.project_acceptance:
             if c.check == "command" and not c.command:
                 raise SupervisorError(f"criterion {c.id} has no command")
+
+    @staticmethod
+    def _check_criteria(owner: str, criteria) -> None:
+        ids = [c.id for c in criteria]
+        if len(set(ids)) != len(ids):
+            raise SupervisorError(f"{owner}: duplicate acceptance criterion ids {ids}")
+        reserved = [i for i in ids if i in RESERVED_CRITERIA]
+        if reserved:
+            raise SupervisorError(f"{owner}: criterion ids {reserved} are reserved for the orchestrator")
 
     @staticmethod
     def _check_task_id(tid: str) -> None:
@@ -325,6 +359,7 @@ class Orchestrator:
                 deps = TaskSpec.model_validate_json(r["spec_json"]).depends_on
                 if any(status.get(d) == TaskStatus.FAILED.value for d in deps):
                     self.store.update_task(pid, r["id"], status=TaskStatus.FAILED)
+                    status[r["id"]] = TaskStatus.FAILED.value  # keep the local view current (no false "deadlock")
                     self.log(pid, "task_failed", f"{r['id']}: dependency failed")
                     continue
                 if all(status.get(d) == TaskStatus.ACCEPTED.value for d in deps):
@@ -349,6 +384,7 @@ class Orchestrator:
                     self._check_task_id(t.id)
                     for rel in t.hidden_files:
                         safe_relpath(rel)
+                    self._check_criteria(t.id, t.acceptance)
                     if t.id in existing_ids:
                         raise SupervisorError(f"supervisor re-used task id {t.id}")
                     t = self._default_assign(t, available)
@@ -485,11 +521,16 @@ class Orchestrator:
                 if not gate.check("live_trading_code", f"{tid}/{n}/{f.detail[:40]}", f.detail):
                     ev.security.append(f)
             validator = Validator(self.cfg.security, approve_unlisted=lambda c: gate.check(
-                "run_unlisted_command", " ".join(c), f"run {' '.join(c)}"), scratch_dir=self.scratch_dir)
+                "run_unlisted_command", " ".join(c), f"run {' '.join(c)}"), scratch_dir=self.scratch_dir,
+                proc_dir=self.proc_dir)
             # Validate a disposable checkout of exactly the committed head: hidden files are injected there,
             # never into the task worktree, and nothing survives an interrupted run.
             async with self._scratch(head) as vdir:
-                crit, runs = await validator.evaluate(cmd_criteria, vdir, spec.hidden_files, None, ev.security)
+                crit, runs = await validator.evaluate(cmd_criteria, vdir, {}, None, ev.security)
+            if spec.hidden_files:
+                # Fresh checkout: nothing the submission ran above can have touched it.
+                async with self._scratch(head) as hdir:
+                    crit.append(await validator.verify_hidden(hdir, spec.hidden_files))
             ev.criteria, ev.validation = crit, runs
             passed = sum(c.passed for c in crit)
             self.log(pid, "validated", f"{tid} attempt {n}: {passed}/{len(crit)} automated criteria passed; "
@@ -507,7 +548,8 @@ class Orchestrator:
         self._check_pause(pid)
         other = [c for c in spec.acceptance if c.check in ("review_approved", "no_security_findings")]
         crit2, _ = await Validator(self.cfg.security).evaluate(other, path, {}, ev.review, ev.security)
-        ev.criteria = [c for c in ev.criteria if c.criterion_id not in {x.criterion_id for x in crit2}] + crit2
+        replace = {x.criterion_id for x in crit2} - RESERVED_CRITERIA  # ids are unique; reserved ids never replaced
+        ev.criteria = [c for c in ev.criteria if c.criterion_id not in replace] + crit2
         ev.history = self._history(pid, tid, n)
         decision = await supervisor.assess_task(ev)
         decision = self._sanitize_decision(decision, available, implementer, reviewer)
@@ -530,14 +572,19 @@ class Orchestrator:
         failed = [c.criterion_id for c in ev.criteria if not c.passed]
         if failed:
             problems.append(f"failed criteria: {failed}")
-        if ev.reviewer and ev.review is None:
-            problems.append("no independent review recorded")
+        review_missing = ev.review is None or not ev.review.valid
+        if ev.reviewer is None:
+            problems.append("no independent reviewer was available")
+        elif review_missing:
+            problems.append("no valid independent review was obtained")
+        elif not ev.review.approved:
+            problems.append("independent reviewer did not approve")
         if ev.review is not None and ev.review.blocking_issues(include_medium=False):
             problems.append("independent review has high/critical issues")
         if not problems:
             return d
         rationale = "orchestrator invariant overrode supervisor ACCEPT: " + "; ".join(problems)
-        if violations:
+        if violations or ev.reviewer is None or review_missing:  # needs a human / a reviewer, not a new attempt
             return TaskDecision(action=DecisionAction.ESCALATE, rationale=rationale)
         if ev.attempt >= ev.task.max_attempts:
             return TaskDecision(action=DecisionAction.FAIL, rationale=rationale)
@@ -655,16 +702,20 @@ class Orchestrator:
                 self._halt = True
                 raise SecurityHalt("; ".join(t.detail for t in tampered))
             try:
+                if not res.ok:
+                    raise ValueError(f"reviewer run failed: {res.error}")
                 report = ReviewReport.model_validate(res.structured or json.loads(res.final_message))
+                report.valid = True  # validity is decided here, never by the worker
                 self.log(pid, "reviewed", f"{spec.id} attempt {n}: approved={report.approved} "
                          f"issues={[f'{i.severity}:{i.description[:60]}' for i in report.issues]}")
                 return report
             except Exception as exc:  # untrusted output that does not match the schema
                 last_error = f"{type(exc).__name__}: {str(exc)[:300]}"
                 self.log(pid, "review_invalid", f"{spec.id}: reviewer output invalid ({last_error}); retry {try_no}")
-        return ReviewReport(approved=False, summary=f"review could not be completed: {last_error}", issues=[
-            ReviewIssue(severity="low", file="", description="independent review unavailable",
-                        suggestion="re-run review")])
+        # Exhausted retries are a blocking failure, not a low-severity note.
+        return ReviewReport(approved=False, valid=False, summary=f"review could not be completed: {last_error}",
+                            issues=[ReviewIssue(severity="high", file="", description="independent review could not be "
+                                                "completed", suggestion="re-run the review with an available worker")])
 
     def _history(self, pid: str, tid: str, n: int) -> list[AttemptSummary]:
         out = []
@@ -697,11 +748,14 @@ class Orchestrator:
                                 status=TaskStatus(r["status"]), attempts=r["attempts"],
                                 last_decision=(TaskDecision.model_validate_json(r["last_decision_json"]).rationale
                                                if r["last_decision_json"] else "")) for r in rows]
-        validator = Validator(self.cfg.security, scratch_dir=self.scratch_dir)
+        validator = Validator(self.cfg.security, scratch_dir=self.scratch_dir, proc_dir=self.proc_dir)
         hidden = dict(plan.project_hidden_files)
         assessed_sha = self.wt.head(integ)
         async with self._scratch(assessed_sha) as vdir:
-            crit, runs = await validator.evaluate(plan.project_acceptance, vdir, hidden, None, [])
+            crit, runs = await validator.evaluate(plan.project_acceptance, vdir, {}, None, [])
+        if hidden:
+            async with self._scratch(assessed_sha) as hdir:
+                crit.append(await validator.verify_hidden(hdir, hidden))
         rnd = self.store.get_project(pid)["round"] or 1
         ev = ProjectEvidence(objective=plan.objective, tasks=outcomes, criteria=crit, validation=runs, round=rnd)
         decision = await supervisor.assess_project(ev)
@@ -734,6 +788,8 @@ class Orchestrator:
         sha = final.get("integration_head")
         if not sha:
             raise SupervisorError(f"project {pid} has no recorded assessed commit")
+        if self.control_drift:
+            raise SecurityHalt(f"orchestrator controls changed since last trusted: {self.control_drift}")
         lease = RepoLease(self.state_dir)
         lease.acquire()  # raises LeaseHeld if another orchestrator process is active
         try:

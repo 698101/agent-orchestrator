@@ -22,7 +22,16 @@ from ..config import WslConfig
 _DRIVE = re.compile(r"^([A-Za-z]):[\\/]?(.*)$")
 # Wrapper runs as `sh -c SCRIPT pidfile cmd...`: positional args only, so nothing is shell-interpolated.
 _WRAPPER = 'echo $$ > "$0" && exec "$@"'
-_KILLER = 'p=$(cat "$0" 2>/dev/null) || exit 0; kill -TERM "$p" 2>/dev/null; sleep 3; kill -KILL -- "-$p" 2>/dev/null; exit 0'
+# dash's builtin `kill` rejects `-- -PGID` ("Illegal number"), so use procps /bin/kill explicitly and verify the
+# whole process group is gone; exit non-zero (recovery keeps the record) if it is not.
+_KILLER = (
+    'p=$(cat "$0" 2>/dev/null) || exit 0; [ -n "$p" ] || exit 0; '
+    'K=/bin/kill; [ -x "$K" ] || K=/usr/bin/kill; '
+    'kill -TERM "$p" 2>/dev/null; '
+    'i=0; while "$K" -0 -- "-$p" 2>/dev/null && [ $i -lt 10 ]; do sleep 0.3; i=$((i+1)); done; '
+    '"$K" -KILL -- "-$p" 2>/dev/null; sleep 0.2; '
+    'if "$K" -0 -- "-$p" 2>/dev/null; then echo "process group $p still alive"; exit 1; fi; exit 0'
+)
 
 
 class WslPathError(ValueError):

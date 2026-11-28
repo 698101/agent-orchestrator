@@ -171,6 +171,9 @@ class ReviewReport(StrictModel):
     approved: bool
     summary: str
     issues: list[ReviewIssue] = Field(default_factory=list)
+    # Set False only by the engine when no schema-valid review could be obtained. (A worker supplying this
+    # field can only make its own review count as invalid.)
+    valid: bool = True
 
     def blocking_issues(self, include_medium: bool = True) -> list[ReviewIssue]:
         levels = {"high", "critical"} | ({"medium"} if include_medium else set())

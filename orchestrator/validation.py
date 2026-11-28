@@ -4,6 +4,8 @@ optionally with supervisor-held hidden acceptance files temporarily present."""
 from __future__ import annotations
 
 import ast
+import hashlib
+import os
 import shutil
 import sys
 import tempfile
@@ -78,7 +80,7 @@ def hidden_files_present(root: Path, files: dict[str, str]) -> Iterator[None]:
             missing = [d for d in [target.parent, *target.parent.parents] if not d.exists()]
             created_dirs.extend(missing)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_bytes(content.encode("utf-8"))  # exact bytes: no newline translation (hash-verified)
             written.append(target)
         yield
     finally:
@@ -100,11 +102,20 @@ def hidden_files_present(root: Path, files: dict[str, str]) -> Iterator[None]:
 
 class Validator:
     def __init__(self, sec: SecurityConfig, approve_unlisted=None, timeout_s: float = 600,
-                 scratch_dir: Path | None = None):
+                 scratch_dir: Path | None = None, proc_dir: Path | None = None):
         self.sec = sec
+        # Validation children get durable process records (reaped on resume) and, on Windows, must be inside
+        # the kill-on-close job: if containment cannot be established the run fails closed.
+        self.proc_dir = Path(proc_dir) if proc_dir else None
         self.approve_unlisted = approve_unlisted  # callable(cmd) -> bool
         self.timeout_s = timeout_s
         self.scratch_dir = Path(scratch_dir) if scratch_dir else Path(tempfile.gettempdir()) / "orch-validate"
+
+    def _proc_kwargs(self, label: str) -> dict:
+        kw: dict = {"require_containment": os.name == "nt"}
+        if self.proc_dir is not None:
+            kw.update(proc_record=self.proc_dir / f"{uuid.uuid4().hex}.json", label=label)
+        return kw
 
     async def run_command(self, cmd: list[str], cwd: Path) -> ValidationResult:
         if not command_allowed(cmd, self.sec.command_allowlist):
@@ -113,7 +124,7 @@ class Validator:
                                         skipped_reason="command not in allowlist and not approved")
         argv = resolve_command(cmd)
         env = build_worker_env(self.sec)
-        res = await run_process(argv, cwd=str(cwd), env=env, timeout_s=self.timeout_s)
+        res = await run_process(argv, cwd=str(cwd), env=env, timeout_s=self.timeout_s, **self._proc_kwargs("validate"))
         out = sanitize_output(res.stdout + "\n" + res.stderr, 20_000)
         return ValidationResult(command=cmd, exit_code=res.returncode, passed=res.returncode == 0 and not res.timed_out,
                                 output_tail=out[-6000:], duration_s=res.duration_s)
@@ -127,36 +138,37 @@ class Validator:
         security: list[SecurityFinding],
         validation_cache: dict[str, ValidationResult] | None = None,
     ) -> tuple[list[CriterionResult], list[ValidationResult]]:
+        """Evaluate supervisor criteria on a checkout WITHOUT hidden files. Hidden acceptance tests are run
+        separately by `verify_hidden` in a fresh checkout, so submission code executed here cannot reach them."""
+        if hidden:
+            raise ValueError("hidden files must be verified with verify_hidden() in a fresh checkout")
         results: list[CriterionResult] = []
         runs: list[ValidationResult] = []
         cache = validation_cache if validation_cache is not None else {}
-        with hidden_files_present(cwd, hidden):
-            for c in criteria:
-                if c.check == "command":
-                    if not c.command:
-                        results.append(CriterionResult(criterion_id=c.id, passed=False, detail="no command"))
-                        continue
-                    key = "\x00".join(c.command)
-                    if key not in cache:
-                        cache[key] = await self.run_command(c.command, cwd)
-                        runs.append(cache[key])
-                    v = cache[key]
-                    detail = v.skipped_reason or f"exit={v.exit_code}\n{v.output_tail[-1500:]}"
-                    results.append(CriterionResult(criterion_id=c.id, passed=v.passed, detail=detail))
-                elif c.check == "files_exist":
-                    missing = [p for p in c.paths if not ensure_within(cwd, p).exists()]
-                    results.append(CriterionResult(criterion_id=c.id, passed=not missing,
-                                                   detail=f"missing: {missing}" if missing else "all present"))
-                elif c.check == "review_approved":
-                    ok = review is not None and review.approved and not review.blocking_issues(include_medium=False)
-                    results.append(CriterionResult(criterion_id=c.id, passed=ok,
-                                                   detail="approved" if ok else "independent review did not approve"))
-                elif c.check == "no_security_findings":
-                    bad = [s for s in security if s.severity == "violation"]
-                    results.append(CriterionResult(criterion_id=c.id, passed=not bad,
-                                                   detail="; ".join(s.detail for s in bad) or "none"))
-            if any(is_test_file(r) for r in hidden):
-                results.append(await self.verify_hidden(cwd, hidden))
+        for c in criteria:
+            if c.check == "command":
+                if not c.command:
+                    results.append(CriterionResult(criterion_id=c.id, passed=False, detail="no command"))
+                    continue
+                key = "\x00".join(c.command)
+                if key not in cache:
+                    cache[key] = await self.run_command(c.command, cwd)
+                    runs.append(cache[key])
+                v = cache[key]
+                detail = v.skipped_reason or f"exit={v.exit_code}\n{v.output_tail[-1500:]}"
+                results.append(CriterionResult(criterion_id=c.id, passed=v.passed, detail=detail))
+            elif c.check == "files_exist":
+                missing = [p for p in c.paths if not ensure_within(cwd, p).exists()]
+                results.append(CriterionResult(criterion_id=c.id, passed=not missing,
+                                               detail=f"missing: {missing}" if missing else "all present"))
+            elif c.check == "review_approved":
+                ok = review is not None and review.approved and not review.blocking_issues(include_medium=False)
+                results.append(CriterionResult(criterion_id=c.id, passed=ok,
+                                               detail="approved" if ok else "independent review did not approve"))
+            elif c.check == "no_security_findings":
+                bad = [s for s in security if s.severity == "violation"]
+                results.append(CriterionResult(criterion_id=c.id, passed=not bad,
+                                               detail="; ".join(s.detail for s in bad) or "none"))
         return results, runs
 
     async def verify_hidden(self, cwd: Path, hidden: dict[str, str]) -> CriterionResult:
@@ -171,6 +183,31 @@ class Validator:
         expected = expected_hidden_tests(hidden)
         if not expected:
             return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False, detail="hidden files define no tests")
+        with hidden_files_present(cwd, hidden):
+            want = {r: hashlib.sha256(c.encode("utf-8")).hexdigest() for r, c in hidden.items()}
+
+            def drift() -> list[str]:
+                bad = []
+                for r, h in want.items():
+                    p = safe_join(cwd, r)
+                    if not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != h:
+                        bad.append(r)
+                return bad
+
+            # Fresh checkout: verify the injected files are byte-identical to the supervisor's originals
+            # immediately before AND after the run (a rewrite during the run invalidates the result).
+            before = drift()
+            if before:
+                return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False,
+                                       detail=f"hidden files differ from the supervisor's originals: {before}")
+            result = await self._run_hidden(cwd, hidden, expected)
+            after = drift()
+            if after:
+                return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False,
+                                       detail=f"hidden files were modified during the run: {after}")
+            return result
+
+    async def _run_hidden(self, cwd: Path, hidden: dict[str, str], expected: set[tuple[str, str]]) -> CriterionResult:
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
         run_id = uuid.uuid4().hex[:10]
         ini = self.scratch_dir / f"{run_id}.ini"
@@ -181,7 +218,8 @@ class Validator:
         argv = [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--noconftest",
                 "-c", str(ini), "--rootdir", str(cwd), f"--junitxml={xml}", *tests]
         try:
-            res = await run_process(argv, cwd=str(cwd), env=build_worker_env(self.sec), timeout_s=self.timeout_s)
+            res = await run_process(argv, cwd=str(cwd), env=build_worker_env(self.sec), timeout_s=self.timeout_s,
+                                    **self._proc_kwargs("hidden-acceptance"))
             if not xml.exists():
                 return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False,
                                        detail=f"no junit report (exit {res.returncode}): {res.stdout[-800:]}")
