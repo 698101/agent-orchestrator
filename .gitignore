@@ -4,3 +4,4 @@ __pycache__/
 .orch/
 demo-runs/
 local.toml
+*.stackdump

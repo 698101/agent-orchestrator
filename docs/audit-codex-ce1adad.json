@@ -1,0 +1,63 @@
+{
+  "commit": "ce1adad",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "Static audit found exploitable isolation gaps, process-cleanup defects, and recovery/concurrency bugs. No files were modified. Tests were inspected but not run because they create files.",
+  "issues": [
+    {
+      "severity": "critical",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.run_command and Validator._run_hidden execute worker-controlled Python on the host with the user's filesystem and network privileges. A submitted conftest.py or imported module can modify .orch/state.db, approvals, budgets, other worktrees, or credential files. Environment scrubbing and process Job Objects do not restrict those accesses. Supervisor-provided hidden_files are also executed without a code-execution approval gate. This remains exploitable despite the documented limitation.",
+      "suggestion": "Run validation in an OS-enforced sandbox with no credentials, network, orchestration state, or shared writable git metadata. Treat supervisor-generated test code as untrusted executable input."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py",
+      "description": "Validator._run_hidden trusts a JUnit report produced by the same interpreter executing the hostile submission. An imported module can inspect sys.argv for --junitxml, enumerate the injected test names, write passing testcase entries, and call os._exit(0). Hidden-file hashes remain unchanged, so verify_hidden accepts tests that never ran. The existing regression only catches persistent source-file rewrites.",
+      "suggestion": "Keep the acceptance harness and verdict generation outside the submission's interpreter and writable security boundary; exercise submitted functionality through an isolated interface."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._validate_plan and _check_task_id accept distinct IDs such as 'TaskA' and 'taska'. On a case-insensitive Windows filesystem these map to the same worktree directory. WorktreeManager.ensure_task returns immediately when that directory already contains .git without checking its branch. Parallel tasks consequently run in the same checkout and can overwrite, commit, or reset each other's work.",
+      "suggestion": "Reject filesystem-equivalent task IDs in initial and corrective plans, and verify an existing worktree's actual branch and ownership before reusing it."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/workers/base.py",
+      "description": "run_process and reap_orphans contain POSIX descendants only by process-group ID. A child launched with start_new_session=True, or one calling setsid(), escapes that group and survives cleanup while the process record is deleted. WslRuntime.kill_command has the same limitation because it checks only the timeout process's group. The detached-descendant regression redirects streams but does not create a new session, so it misses this escape. Surviving validation code can keep modifying files during subsequent checks or recovery.",
+      "suggestion": "Use a container or per-run cgroup that includes all descendants and verify it is empty before proceeding. Add a regression with a descendant that creates a new session."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/workers/base.py",
+      "description": "run_process starts the Windows child before assigning it to the kill-on-close Job Object. The child can spawn a descendant before job.assign executes; assigning the parent later does not retroactively contain that existing descendant. require_containment checks only the parent's assignment, so it can report success while an escaped descendant remains able to modify files after validation.",
+      "suggestion": "Create the process suspended, assign it to the job, persist recovery information, and only then resume its primary thread. Fail before execution if containment cannot be established."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/base.py",
+      "description": "In run_process's timeout handler, _kill_tree obtains the process group through os.getpgid(proc.pid), then awaits proc.communicate without another timeout. If the direct child has already exited but a descendant still holds stdout or stderr open, getpgid fails and the second communicate can wait indefinitely. The later finish() call that kills the original group is never reached.",
+      "suggestion": "Kill the recorded original process group and terminate the job before draining pipes; bound the final drain and retain recovery records if cleanup cannot be confirmed."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._run_attempt records worker usage before persisting the WORKED checkpoint. A crash or database failure after _record_worker commits leaves a completed, charged worker run marked STARTED. Resume resets its edits to base_sha and executes the implementer again. The current crash regression injects failure after WORKED, so it does not cover this window.",
+      "suggestion": "Persist the worker result, usage, and completed phase atomically, and retain durable adapter completion artifacts that recovery can reconcile before discarding a STARTED checkout."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/supervisor/anthropic_adapter.py",
+      "description": "AnthropicSupervisor._call releases its in-memory budget reservation when transport.send raises or is cancelled, and records usage only after a response arrives. A request processed and billed remotely but interrupted locally disappears from both the ledger and call count. Repeated resume attempts can therefore exceed configured spending and call limits.",
+      "suggestion": "Persist a request reservation before sending. Preserve unresolved requests as potentially spent across errors and restarts until their usage can be reconciled."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/lease.py",
+      "description": "RepoLease.__init__ locates the supposedly repository-wide lock inside the configurable state_dir. Two configurations for the same repository with different state directories acquire different locks while sharing git refs and the integration branch. Their git operations are not serialized by the separate WorktreeManager asyncio locks, defeating the repository-wide exclusion guarantee.",
+      "suggestion": "Anchor the execution lease in the canonical git common directory, independently of state_dir and the checkout used to launch the orchestrator."
+    }
+  ],
+  "valid": true
+}
