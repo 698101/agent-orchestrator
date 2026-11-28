@@ -24,7 +24,7 @@ CLIs on your existing subscriptions.
 
 ```powershell
 cd agent-orchestrator
-py -m pytest -q                       # 44 offline tests (fake workers, simulated supervisor)
+py -m pytest -q                       # 52 offline tests (fake workers, simulated supervisor)
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
 py examples/verify_workers.py         # live: each worker does a tiny implement + read-only review
 py -m orchestrator demo               # offline end-to-end demo (deterministic scripted workers)
@@ -103,6 +103,33 @@ py -m orchestrator promote --repo C:\path\to\repo         # merge orch/integrati
 
 `--bare` is deliberately **not** used: it forces `ANTHROPIC_API_KEY` auth, which would bill per token.
 
+### Codex inside WSL (this machine's setup)
+
+On this machine Claude Code runs natively on Windows and Codex runs inside WSL. A gitignored machine profile, `local.toml` (template: `local.example.toml`), selects the runtime. It sits beneath every project config, and the integrity monitor watches it:
+
+```toml
+[workers.codex]
+runtime = "wsl"
+[workers.codex.wsl]
+distro = "Ubuntu"                                 # `wsl -l -v`
+user = "boss1000"                                 # owner of the existing ChatGPT login (~/.codex)
+executable = "/home/boss1000/.local/bin/codex"
+```
+
+`workers/wsl.py` handles the WSL side:
+
+| Concern | Handling |
+|---|---|
+| Distro / user | `wsl.exe -d <distro> -u <user>`. `check-workers` verifies that the distro exists, `timeout(1)` is present, `codex --version` works and `codex login status` reports a ChatGPT login (an API-key login is refused). |
+| Paths | `C:\x\y` → `/mnt/c/x/y` (`mount_root` is configurable). This applies to the workspace (`-C`, `--cd`), the `-o` last-message file and `--output-schema`. UNC and relative paths are rejected. |
+| Git worktrees | Windows worktrees store a `gitdir: C:/…` that Linux git can't follow. The adapter passes `GIT_DIR` and `GIT_WORK_TREE` as translated paths, plus `core.filemode=false` (drvfs shows files as 0777) and `safe.directory`. Verified: Linux git inside the worktree shows only real changes. |
+| Environment | `env -i` with an explicit allowlist: `HOME`, `USER`, `LOGNAME`, `PATH=/usr/local/bin:/usr/bin:/bin`, `LANG`, `TERM`, `NO_COLOR` and the git variables above. The Windows PATH and `WSLENV`-forwarded variables never reach Codex. The Windows-side `wsl.exe` also gets the scrubbed allowlisted environment. |
+| Processes | Linux `timeout -k 15 <n>s` owns the process group. Its pid goes to a pid file, and on cancel or timeout the orchestrator runs `kill -TERM pid; kill -KILL -pgid` inside WSL before killing `wsl.exe`. Verified: no Linux processes remain after a cancel. Exit code 124/137 is reported as a timeout. |
+| Output | Same as native: `--json` events for usage, `-o` for the final message, `--output-schema` for reviews. |
+| Tests | Windows `py` isn't on the Linux PATH, so Codex is told to use `python3 -m pytest` if it's available. The orchestrator always re-runs validation itself on Windows. |
+
+`py examples/verify_workers.py codex` runs a real implement and review task through WSL inside a worktree created by Windows git.
+
 ### Recovery model
 
 Each attempt records a phase: `started → implemented → validated → reviewed → decided`.
@@ -177,7 +204,7 @@ integration branch → supervisor marks the project complete.
 
 ## Tests
 
-`py -m pytest -q` runs 44 tests with no network and no CLIs. They cover:
+`py -m pytest -q` runs 52 tests with no network and no CLIs. They cover:
 
 - the full correction loop
 - real concurrency
@@ -198,3 +225,4 @@ integration branch → supervisor marks the project complete.
 - the mock supervisor rules
 - the Fable request shape, caching, refusal and invalid output
 - the live transport staying disabled by default
+- WSL path translation, worktree git env, env isolation, process-group kill, availability checks and machine-profile layering
