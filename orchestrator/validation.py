@@ -3,15 +3,65 @@ optionally with supervisor-held hidden acceptance files temporarily present."""
 
 from __future__ import annotations
 
+import ast
 import shutil
+import sys
+import tempfile
+import uuid
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterator
 
 from .config import SecurityConfig
 from .models import AcceptanceCriterion, CriterionResult, ReviewReport, SecurityFinding, ValidationResult
 from .security import build_worker_env, command_allowed, ensure_within, resolve_command, sanitize_output
 from .workers.base import run_process
+from .worktree import safe_join, safe_relpath
+
+HIDDEN_CRITERION = "hidden-acceptance"
+
+
+def is_test_file(rel: str) -> bool:
+    name = PurePosixPath(rel.replace("\\", "/")).name
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def expected_hidden_tests(hidden: dict[str, str]) -> set[tuple[str, str]]:
+    """(module stem, qualified test name) for every test the supervisor's hidden files define."""
+    out: set[tuple[str, str]] = set()
+    for rel, src in hidden.items():
+        if not is_test_file(rel):
+            continue
+        stem = PurePosixPath(rel.replace("\\", "/")).stem
+        for node in ast.parse(src).body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                out.add((stem, node.name))
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                for m in node.body:
+                    if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"):
+                        out.add((stem, f"{node.name}.{m.name}"))
+    return out
+
+
+def junit_outcomes(xml_text: str, stems: set[str]) -> dict[tuple[str, str], str]:
+    """Map (module stem, qualified name) -> passed|failed|error|skipped from a pytest junit report."""
+    res: dict[tuple[str, str], str] = {}
+    for tc in ET.fromstring(xml_text).iter("testcase"):
+        parts = (tc.get("classname") or "").split(".")
+        name = (tc.get("name") or "").split("[", 1)[0]
+        idx = next((i for i, p in enumerate(parts) if p in stems), None)
+        if idx is None:
+            continue
+        key = (parts[idx], ".".join(parts[idx + 1:] + [name]))
+        outcome = "passed"
+        for tag in ("failure", "error", "skipped"):
+            if tc.find(tag) is not None:
+                outcome = {"failure": "failed"}.get(tag, tag)
+        # parametrised cases: any non-pass wins
+        if res.get(key, "passed") == "passed":
+            res[key] = outcome
+    return res
 
 
 @contextmanager
@@ -21,7 +71,8 @@ def hidden_files_present(root: Path, files: dict[str, str]) -> Iterator[None]:
     created_dirs: list[Path] = []
     try:
         for rel, content in files.items():
-            target = ensure_within(root, rel)
+            target = safe_join(root, rel)
+            ensure_within(root, rel)
             if target.exists():
                 backups[target] = target.read_bytes()
             missing = [d for d in [target.parent, *target.parent.parents] if not d.exists()]
@@ -48,10 +99,12 @@ def hidden_files_present(root: Path, files: dict[str, str]) -> Iterator[None]:
 
 
 class Validator:
-    def __init__(self, sec: SecurityConfig, approve_unlisted=None, timeout_s: float = 600):
+    def __init__(self, sec: SecurityConfig, approve_unlisted=None, timeout_s: float = 600,
+                 scratch_dir: Path | None = None):
         self.sec = sec
         self.approve_unlisted = approve_unlisted  # callable(cmd) -> bool
         self.timeout_s = timeout_s
+        self.scratch_dir = Path(scratch_dir) if scratch_dir else Path(tempfile.gettempdir()) / "orch-validate"
 
     async def run_command(self, cmd: list[str], cwd: Path) -> ValidationResult:
         if not command_allowed(cmd, self.sec.command_allowlist):
@@ -102,4 +155,43 @@ class Validator:
                     bad = [s for s in security if s.severity == "violation"]
                     results.append(CriterionResult(criterion_id=c.id, passed=not bad,
                                                    detail="; ".join(s.detail for s in bad) or "none"))
+            if any(is_test_file(r) for r in hidden):
+                results.append(await self.verify_hidden(cwd, hidden))
         return results, runs
+
+    async def verify_hidden(self, cwd: Path, hidden: dict[str, str]) -> CriterionResult:
+        """Run ONLY the supervisor's hidden tests under an orchestrator-controlled harness and prove, by name,
+        that every one of them executed and passed.
+
+        Hardening against a submission that tries to neuter acceptance: `python -I` (cwd, PYTHONPATH and user
+        site are not on sys.path when pytest is imported), `--noconftest` (submission conftest.py files are not
+        loaded), `-c <orchestrator ini>` (submission pytest.ini/pyproject/setup.cfg are ignored) and a junit
+        report written outside the checkout. Residual risk: the submission's own modules still execute when the
+        tests import them (see docs/AUDIT.md, open finding on host-side validation)."""
+        expected = expected_hidden_tests(hidden)
+        if not expected:
+            return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False, detail="hidden files define no tests")
+        self.scratch_dir.mkdir(parents=True, exist_ok=True)
+        run_id = uuid.uuid4().hex[:10]
+        ini = self.scratch_dir / f"{run_id}.ini"
+        xml = self.scratch_dir / f"{run_id}.xml"
+        # Forward slashes: pytest's ini parser drops backslashes in Windows paths.
+        ini.write_text(f"[pytest]\npythonpath = {Path(cwd).resolve().as_posix()}\n", encoding="utf-8")
+        tests = [safe_relpath(r) for r in hidden if is_test_file(r)]
+        argv = [sys.executable, "-I", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--noconftest",
+                "-c", str(ini), "--rootdir", str(cwd), f"--junitxml={xml}", *tests]
+        try:
+            res = await run_process(argv, cwd=str(cwd), env=build_worker_env(self.sec), timeout_s=self.timeout_s)
+            if not xml.exists():
+                return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False,
+                                       detail=f"no junit report (exit {res.returncode}): {res.stdout[-800:]}")
+            got = junit_outcomes(xml.read_text(encoding="utf-8"), {s for s, _ in expected})
+        finally:
+            ini.unlink(missing_ok=True)
+            xml.unlink(missing_ok=True)
+        missing = sorted(f"{s}::{n}" for s, n in expected if (s, n) not in got)
+        bad = sorted(f"{s}::{n}={o}" for (s, n), o in got.items() if (s, n) in expected and o != "passed")
+        ok = not missing and not bad and res.returncode == 0
+        detail = (f"{len(expected)} hidden tests verified by name" if ok else
+                  f"exit={res.returncode} missing={missing[:20]} not_passed={bad[:20]}\n{res.stdout[-1200:]}")
+        return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=ok, detail=detail)

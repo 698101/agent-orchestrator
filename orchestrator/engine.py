@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -50,8 +51,9 @@ from .security import (
 from .state import StateStore
 from .supervisor import Supervisor, SupervisorError, build_supervisor
 from .validation import Validator
-from .workers.base import Worker, WorkerUnavailable
-from .worktree import GitError, WorktreeManager, git
+from .workers.base import Worker, WorkerUnavailable, reap_orphans
+from .worktree import GitError, WorktreeManager, git, safe_relpath
+from .security import build_worker_env
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 EXCLUDES = [".orch/", "__pycache__/", ".pytest_cache/", "*.pyc"]
@@ -94,6 +96,8 @@ class Orchestrator:
         self.echo = echo
         self.state_dir = self.repo / config.state_dir
         self.logs_dir = self.state_dir / "logs"
+        self.proc_dir = self.state_dir / "procs"  # durable worker process records (orphan reaping)
+        self.scratch_dir = self.state_dir / "validate"  # disposable validation checkouts + harness files
         self.store = StateStore(self.state_dir / "state.db")
         self.wt = WorktreeManager(self.repo, self.state_dir / "worktrees", config.integration_branch, config.base_branch)
         self._setup_git_excludes()
@@ -193,6 +197,11 @@ class Orchestrator:
             return
         try:
             self.recover(pid)
+            for msg in await reap_orphans(self.proc_dir, build_worker_env(self.cfg.security)):
+                self.log(pid, "recovery", msg)
+            pruned = self.wt.prune_scratch(self.scratch_dir)
+            if pruned:
+                self.log(pid, "recovery", f"removed {pruned} stale validation checkout(s)")
             await self._run(pid)
         finally:
             lease.release()
@@ -279,6 +288,11 @@ class Orchestrator:
             for d in t.depends_on:
                 if d not in ids:
                     raise SupervisorError(f"task {t.id} depends on unknown task {d}")
+        for rel in [r for t in plan.tasks for r in t.hidden_files] + list(plan.project_hidden_files):
+            try:
+                safe_relpath(rel)
+            except PermissionError as exc:
+                raise SupervisorError(f"unsafe hidden file path: {exc}") from None
         for c in [c for t in plan.tasks for c in t.acceptance] + plan.project_acceptance:
             if c.check == "command" and not c.command:
                 raise SupervisorError(f"criterion {c.id} has no command")
@@ -333,6 +347,8 @@ class Orchestrator:
                 existing_ids = {r["id"] for r in self.store.tasks(pid)}
                 for t in decision.new_tasks:
                     self._check_task_id(t.id)
+                    for rel in t.hidden_files:
+                        safe_relpath(rel)
                     if t.id in existing_ids:
                         raise SupervisorError(f"supervisor re-used task id {t.id}")
                     t = self._default_assign(t, available)
@@ -409,9 +425,9 @@ class Orchestrator:
             self._check_pause(pid)
             budget.check_worker_run()
             if resume_phase == AttemptPhase.STARTED:
-                gate.require("reset_worktree", f"{pid}/{tid}/{n}", f"discard partial work in {path}")
-                self.wt.discard_uncommitted(path)
                 base_sha = self.store.attempt(pid, tid, n)["base_sha"]
+                gate.require("reset_worktree", f"{pid}/{tid}/{n}", f"discard partial work in {path}")
+                self.wt.discard_uncommitted(path, base_sha)  # back to the attempt's base, not current HEAD
             else:
                 async with self.wt.lock:
                     if not self.wt.rebase_task_on_integration(path):
@@ -426,7 +442,8 @@ class Orchestrator:
                                 prompt=implement_prompt(spec, n, feedback, self.workers[implementer].test_hint
                                                         or self.cfg.workers.test_command_hint),
                                 workdir=str(path), timeout_s=self.cfg.workers.timeout_s,
-                                log_path=str(log_base) + f"-implement-{implementer}.log")
+                                log_path=str(log_base) + f"-implement-{implementer}.log",
+                                proc_dir=str(self.proc_dir))
             try:
                 res = await self.workers[implementer].run(req)
                 self._record_worker(budget, "implement", res)
@@ -434,14 +451,25 @@ class Orchestrator:
                 budget.release_worker_run()
             if res.rate_limited:
                 raise WorkerUnavailable(f"{implementer}: {res.error}")
-            security = self._post_run_checks(pid, path, base_sha, f"implementer {implementer}")
-            head = self.wt.commit_all(path, f"[orch] {tid} attempt {n} by {implementer}") or self.wt.head(path)
             ev = TaskEvidence(task=spec, attempt=n, implementer=implementer, reviewer=reviewer,
                               implementer_ok=res.ok, implementer_message=res.final_message or (res.error or ""),
-                              security=security, available_workers=available)
+                              available_workers=available)
+            # Checkpoint the finished worker run BEFORE checks/commit: a crash from here on must not
+            # discard its (uncommitted) work or run the worker again.
+            self.store.update_attempt(pid, tid, n, phase=AttemptPhase.WORKED, evidence=ev)
+            self.log(pid, "worked", f"{tid} attempt {n}: ok={res.ok} {res.duration_s:.0f}s tokens={res.usage.total}"
+                     + (f" denials={len(res.permission_denials)}" if res.permission_denials else ""))
+        if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.WORKED):
+            arow0 = self.store.attempt(pid, tid, n)
+            base_sha = arow0["base_sha"]
+            if resume_phase == AttemptPhase.WORKED:
+                ev = TaskEvidence.model_validate_json(arow0["evidence_json"])
+                self.log(pid, "attempt_resume", f"{tid} attempt {n}: worker already finished; checking and committing")
+            # Idempotent: checks look at base..HEAD plus uncommitted changes; commit is a no-op if nothing is left.
+            ev.security = self._post_run_checks(pid, path, base_sha, f"implementer {implementer}")
+            head = self.wt.commit_all(path, f"[orch] {tid} attempt {n} by {implementer}") or self.wt.head(path)
             self.store.update_attempt(pid, tid, n, phase=AttemptPhase.IMPLEMENTED, head_sha=head, evidence=ev)
-            self.log(pid, "implemented", f"{tid} attempt {n}: ok={res.ok} {res.duration_s:.0f}s "
-                     f"tokens={res.usage.total}" + (f" denials={len(res.permission_denials)}" if res.permission_denials else ""))
+            self.log(pid, "implemented", f"{tid} attempt {n}: committed {head[:10]}")
         else:
             ev = TaskEvidence.model_validate_json(self.store.attempt(pid, tid, n)["evidence_json"])
         arow = self.store.attempt(pid, tid, n)
@@ -449,7 +477,7 @@ class Orchestrator:
 
         # ---------------- phase: validate
         cmd_criteria = [c for c in spec.acceptance if c.check in ("command", "files_exist")]
-        if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.IMPLEMENTED):
+        if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.WORKED, AttemptPhase.IMPLEMENTED):
             self._check_pause(pid)
             ev.changed_files = self.wt.changed_files(path, base_sha, head)
             ev.diff = self.wt.diff(path, base_sha, head)
@@ -457,11 +485,11 @@ class Orchestrator:
                 if not gate.check("live_trading_code", f"{tid}/{n}/{f.detail[:40]}", f.detail):
                     ev.security.append(f)
             validator = Validator(self.cfg.security, approve_unlisted=lambda c: gate.check(
-                "run_unlisted_command", " ".join(c), f"run {' '.join(c)}"))
-            # An interrupted earlier validation may have left injected hidden files behind: restore those paths
-            # to the committed state first so stale copies are neither "backed up" nor kept.
-            self.wt.restore_paths(path, list(spec.hidden_files), head)
-            crit, runs = await validator.evaluate(cmd_criteria, path, spec.hidden_files, None, ev.security)
+                "run_unlisted_command", " ".join(c), f"run {' '.join(c)}"), scratch_dir=self.scratch_dir)
+            # Validate a disposable checkout of exactly the committed head: hidden files are injected there,
+            # never into the task worktree, and nothing survives an interrupted run.
+            async with self._scratch(head) as vdir:
+                crit, runs = await validator.evaluate(cmd_criteria, vdir, spec.hidden_files, None, ev.security)
             ev.criteria, ev.validation = crit, runs
             passed = sum(c.passed for c in crit)
             self.log(pid, "validated", f"{tid} attempt {n}: {passed}/{len(crit)} automated criteria passed; "
@@ -469,7 +497,8 @@ class Orchestrator:
             self.store.update_attempt(pid, tid, n, phase=AttemptPhase.VALIDATED, evidence=ev)
 
         # ---------------- phase: independent review
-        if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.IMPLEMENTED, AttemptPhase.VALIDATED):
+        if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.WORKED, AttemptPhase.IMPLEMENTED,
+                            AttemptPhase.VALIDATED):
             self._check_pause(pid)
             ev.review = await self._review(pid, spec, n, implementer, reviewer, path, ev, budget, log_base, head)
             self.store.update_attempt(pid, tid, n, phase=AttemptPhase.REVIEWED, evidence=ev)
@@ -548,6 +577,17 @@ class Orchestrator:
             self.store.update_task(pid, tid, status=TaskStatus.BLOCKED)
         return decision
 
+    @asynccontextmanager
+    async def _scratch(self, ref: str):
+        async with self.wt.lock:
+            cm = self.wt.scratch_checkout(ref, self.scratch_dir)
+            vdir = cm.__enter__()
+        try:
+            yield vdir
+        finally:
+            async with self.wt.lock:
+                cm.__exit__(None, None, None)
+
     def _post_run_checks(self, pid: str, path: Path, base_sha: str, who: str) -> list[SecurityFinding]:
         findings: list[SecurityFinding] = []
         tampered = self.integrity.verify()
@@ -585,7 +625,8 @@ class Orchestrator:
             req = WorkerRequest(task_id=spec.id, attempt=n, role=WorkerRole.REVIEW, read_only=True,
                                 prompt=review_prompt(spec, implementer, ev.diff[:60_000], ev.validation),
                                 workdir=str(path), output_schema=REVIEW_SCHEMA, timeout_s=self.cfg.workers.timeout_s,
-                                log_path=str(log_base) + f"-review-{reviewer}-{try_no}.log")
+                                log_path=str(log_base) + f"-review-{reviewer}-{try_no}.log",
+                                proc_dir=str(self.proc_dir))
             try:
                 res = await self.workers[reviewer].run(req)
                 self._record_worker(budget, "review", res)
@@ -656,10 +697,11 @@ class Orchestrator:
                                 status=TaskStatus(r["status"]), attempts=r["attempts"],
                                 last_decision=(TaskDecision.model_validate_json(r["last_decision_json"]).rationale
                                                if r["last_decision_json"] else "")) for r in rows]
-        validator = Validator(self.cfg.security)
+        validator = Validator(self.cfg.security, scratch_dir=self.scratch_dir)
         hidden = dict(plan.project_hidden_files)
-        self.wt.restore_paths(integ, list(hidden), "HEAD")  # drop stale copies left by an interrupted run
-        crit, runs = await validator.evaluate(plan.project_acceptance, integ, hidden, None, [])
+        assessed_sha = self.wt.head(integ)
+        async with self._scratch(assessed_sha) as vdir:
+            crit, runs = await validator.evaluate(plan.project_acceptance, vdir, hidden, None, [])
         rnd = self.store.get_project(pid)["round"] or 1
         ev = ProjectEvidence(objective=plan.objective, tasks=outcomes, criteria=crit, validation=runs, round=rnd)
         decision = await supervisor.assess_project(ev)
@@ -671,7 +713,7 @@ class Orchestrator:
                                                  f"unfinished={unfinished} failed={failed_c}")
         self.log(pid, "project_assessment", f"complete={decision.complete}: {decision.rationale}")
         final = {"decision": decision.model_dump(), "evidence": ev.model_dump(),
-                 "integration_branch": self.wt.integration_branch, "integration_head": self.wt.head(integ),
+                 "integration_branch": self.wt.integration_branch, "integration_head": assessed_sha,
                  "budget": BudgetManager(self.cfg.budget, self.store, pid).summary()}
         self.store.save_final(pid, final)
         if decision.complete:
@@ -681,8 +723,24 @@ class Orchestrator:
         return decision
 
     async def promote(self, pid: str) -> str:
-        gate = self._gate(pid)
-        gate.require("promote_to_base", f"{pid}/promote", f"merge {self.wt.integration_branch} into {self.wt.base_branch}")
-        sha = self.wt.promote()
-        self.log(pid, "promoted", f"{self.wt.integration_branch} -> {self.wt.base_branch} @ {sha[:10]}")
-        return sha
+        """Merge the commit that passed this project's final assessment into the user's base branch.
+
+        Requires a COMPLETED project, holds the repository lease, and binds both the approval and the merge to
+        the recorded assessed SHA, so an old approval can never promote later or concurrent work."""
+        row = self.store.get_project(pid)
+        if row is None or row["status"] != ProjectStatus.COMPLETED.value:
+            raise SupervisorError(f"project {pid} is not completed; refusing to promote")
+        final = json.loads(row["final_json"] or "{}")
+        sha = final.get("integration_head")
+        if not sha:
+            raise SupervisorError(f"project {pid} has no recorded assessed commit")
+        lease = RepoLease(self.state_dir)
+        lease.acquire()  # raises LeaseHeld if another orchestrator process is active
+        try:
+            self._gate(pid).require("promote_to_base", f"{pid}/promote/{sha}",
+                                    f"merge assessed commit {sha[:10]} into {self.wt.base_branch}")
+            merged = self.wt.promote(sha)
+        finally:
+            lease.release()
+        self.log(pid, "promoted", f"{sha[:10]} -> {self.wt.base_branch} @ {merged[:10]}")
+        return merged

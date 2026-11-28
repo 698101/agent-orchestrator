@@ -52,6 +52,7 @@ class AttemptPhase(str, Enum):
     """Checkpoints inside one implementation attempt (used for recovery)."""
 
     STARTED = "started"
+    WORKED = "worked"  # implementer finished; result persisted, changes not yet checked/committed
     IMPLEMENTED = "implemented"  # worker finished and changes were committed
     VALIDATED = "validated"
     REVIEWED = "reviewed"
@@ -129,6 +130,7 @@ class WorkerRequest(StrictModel):
     output_schema: dict[str, Any] | None = None
     timeout_s: float = 900
     log_path: str | None = None
+    proc_dir: str | None = None  # durable process records (orphan reaping after an orchestrator crash)
 
 
 class WorkerResult(StrictModel):

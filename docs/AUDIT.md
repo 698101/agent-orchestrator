@@ -29,23 +29,17 @@ untrusted test code on the host need an OS-level sandbox, so they are documented
 ## Re-audit of `a9612c7` (after fixes)
 
 Same auditor, prompt and method. Raw report: [`audit-codex-a9612c7.json`](audit-codex-a9612c7.json).
-**Verdict: not approved.** 2 critical, 6 high and 5 medium findings. Status: **recorded, not yet fixed.**
+**Verdict: not approved.** 2 critical, 6 high and 5 medium findings. The regression and all six highs are addressed
+below. Tests are in `tests/test_reaudit_fixes.py`.
 
-- **Regression introduced by fix #12 (critical):** `WorktreeManager.restore_paths` now runs on
-  `hidden_files` paths *before* `hidden_files_present` checks containment. A supervisor-supplied absolute or `../`
-  path could make it delete a host file. The current MockSupervisor's paths are fixed and safe, but this must be
-  fixed before any LLM supervisor goes live.
-- **Still open (previously #1 and #2):** validation runs on the host, and the hidden tests run in the submission's
-  pytest process.
-- **Weakness in fix #8:** the PID-file lease has a race between creation and write, and on stale-lock removal. It
-  should use an OS-held lock.
-- **New:**
-  - Worker processes can survive an orchestrator crash.
-  - Worker completion isn't checkpointed before commit, so a crash re-runs the worker.
-  - `promote` isn't bound to a completed project's final SHA and doesn't take the lease.
-  - Git paths are parsed without NUL delimiters, so quoted or non-ASCII names can evade protected-path checks.
-  - A review that failed to complete isn't a hard acceptance gate.
-  - Corrective-round task insertion isn't atomic.
-  - Supervisor call-count reservations exist only in memory.
-  - Worker output is buffered without a limit.
-  - `C:relative` drive-relative paths are accepted.
+| # | Sev | Finding | Disposition |
+|---|-----|---------|-------------|
+| R1 | critical | **Regression from fix #12:** `restore_paths` ran on supervisor-supplied hidden paths before the containment check, so `../` or absolute paths could delete host files. | **Fixed.** (a) Validation now runs in a disposable `git worktree add --detach` checkout of the exact validated commit (`.orch/validate/v-*`). Hidden files are injected only there, and the task worktree is never touched, so the stale-file cleanup is no longer needed. Leftover checkouts are pruned on resume. (b) Every hidden path in the plan or in added tasks must pass `safe_relpath` (no absolute, drive, UNC or `..` components) before anything runs. (c) `restore_paths` and hidden-file injection use `safe_join`, which refuses escapes and symlinked components. Tests: `test_unsafe_hidden_paths_rejected_before_any_file_operation`, `test_validation_never_touches_task_worktree`, `test_safe_join_refuses_traversal_and_symlinks` (the symlink case is skipped on Windows without Developer Mode). |
+| R2 | critical | Validation runs worker-controlled code on the host. | **Open** (same as #1). It needs an OS sandbox. |
+| R3 | high | Hidden tests run in the submission's pytest process and config, so a `conftest.py` can deselect or neuter them. | **Mitigated.** A separate `hidden-acceptance` criterion runs *only* the hidden tests with `python -I` (no cwd, PYTHONPATH or user site when pytest is imported), `--noconftest`, an orchestrator-owned `-c` ini (the submission's pytest.ini, pyproject and setup.cfg are ignored) and a JUnit report written outside the checkout. Every test the hidden files define (found by AST) must appear in the report **by name** and pass. Residual risk: the submission's own modules still execute when the tests import them (part of R2). Test: `test_conftest_that_hides_acceptance_tests_is_caught` (the normal suite is fooled and passes; the harness fails the task). |
+| R4 | high | The PID-file lease had races (empty file, check-then-unlink, unconditional release). | **Fixed.** The lease is now an OS-held lock (`msvcrt.locking` / `flock`) on `.orch/run.lock`, held for the whole run and released by the OS if the process dies. Nothing is ever unlinked. Test: `test_lease_is_os_held_across_processes`. |
+| R5 | high | Workers survive an orchestrator crash and can race the resumed run. | **Fixed.** On Windows every child goes into a Job Object with `KILL_ON_JOB_CLOSE`, so the OS kills all worker trees when the orchestrator dies (verified with `os._exit`). Each run also writes a durable process record (`.orch/procs/*.json`). For WSL the record carries the Linux kill command, and the pid file is kept in the durable directory. Resume reaps the records before doing anything else. Tests: `test_reap_orphans_runs_recorded_kill_commands`, `test_worker_process_records_are_written_and_removed`. |
+| R6 | high | Worker completion wasn't checkpointed before checks and commit, so a crash re-ran the worker, and the reset went to HEAD instead of `base_sha`. | **Fixed.** A new `worked` phase is persisted right after the worker returns. Resuming from it runs the idempotent checks and commit without running the worker again. A `started` resume resets to the attempt's `base_sha`. Test: `test_crash_after_worker_finished_does_not_rerun_worker`. |
+| R7 | high | `promote` didn't require a completed project, didn't take the lease, and merged the moving integration branch under a reusable approval. | **Fixed.** It requires `COMPLETED`, takes the lease, and merges exactly the recorded assessed SHA (`final_json.integration_head`). The approval key includes that SHA. Test: `test_promote_requires_completed_project_and_binds_sha` (a later commit on integration is not promoted). |
+| R8 | high | Git paths were parsed newline-delimited and quoted, so non-ASCII protected paths could be missed. | **Fixed.** `status --porcelain=v1 -z` (rename/copy source entries handled) and `diff --name-only -z --no-renames`. Test: `test_git_paths_with_quoting_and_renames` (`.github/workflows/ü.yml` is detected as protected). |
+| R9–R13 | medium | A review that never completed isn't a hard gate; corrective-round insertion isn't atomic; call-count reservations are memory-only; worker output is unbounded; `C:relative` is accepted. | **Not yet fixed** (out of scope for this round). |

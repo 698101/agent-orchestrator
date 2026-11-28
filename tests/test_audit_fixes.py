@@ -140,16 +140,17 @@ def test_second_run_refused_while_lease_held(repo, cfg, scenario):
     """Finding: no inter-process lease; two resumes could drive the same attempt."""
     o = make(repo, cfg, scenario)
     pid = o.store.create_project("x")
+    # Re-audit (a9612c7): the lease is now an OS-held lock, so a leftover lock *file* means nothing --
+    # only a live holder blocks.
     held = RepoLease(o.state_dir)
-    held.path.parent.mkdir(parents=True, exist_ok=True)
-    held.path.write_text(json.dumps({"pid": __import__("os").getpid(), "since": "now"}))  # live owner
+    held.acquire()  # live owner
     run(o.resume(pid))
     assert o.store.get_project(pid)["status"] == "created"  # nothing ran
     assert o.store.events(pid, ["lease_held"])
-    held.path.write_text(json.dumps({"pid": 999999, "since": "long ago"}))  # dead owner -> stale
+    held.release()  # owner gone (a crashed process releases the OS lock the same way)
+    assert held.path.exists()  # stale file left behind on purpose: harmless
     run(o.resume(pid))
     assert o.store.get_project(pid)["status"] == "completed"
-    assert not held.path.exists()
 
 
 def test_budget_reservations_and_output_ceiling(tmp_path):

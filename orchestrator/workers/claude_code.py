@@ -72,8 +72,13 @@ class ClaudeCodeWorker(Worker):
     async def run(self, req: WorkerRequest) -> WorkerResult:
         argv = self.build_argv(req)
         env = build_worker_env(self.sec)
+        extra: dict = {}
+        if req.proc_dir:
+            import uuid
+            from pathlib import Path
+            extra = {"proc_record": Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", "label": f"claude {req.task_id}"}
         proc = await run_process(argv, cwd=req.workdir, env=env, stdin_text=req.prompt,
-                                 timeout_s=req.timeout_s, log_path=req.log_path)
+                                 timeout_s=req.timeout_s, log_path=req.log_path, **extra)
         combined = proc.stdout + "\n" + proc.stderr
         data: dict = {}
         try:

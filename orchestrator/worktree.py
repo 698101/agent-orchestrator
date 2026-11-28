@@ -9,7 +9,10 @@ import asyncio
 import re
 import shutil
 import subprocess
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 GIT_ID = ["-c", "user.name=orchestrator", "-c", "user.email=orchestrator@localhost", "-c", "core.autocrlf=false"]
 
@@ -28,6 +31,34 @@ def git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True) -> 
     if check and res.returncode != 0:
         raise GitError(f"git {' '.join(args)} failed in {cwd}: {res.stderr.strip() or res.stdout.strip()}")
     return res.stdout.strip() if strip else res.stdout
+
+
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def safe_relpath(rel: str) -> str:
+    """Validate an untrusted repository-relative path (no absolute, drive, UNC or '..' components)."""
+    if not rel or "\0" in rel:
+        raise PermissionError(f"invalid path {rel!r}")
+    norm = rel.replace("\\", "/")
+    if norm.startswith("/") or _DRIVE_RE.match(norm) or any(p in ("..",) for p in norm.split("/")):
+        raise PermissionError(f"path {rel!r} must be relative and stay inside the repository")
+    return norm
+
+
+def safe_join(root: Path, rel: str) -> Path:
+    """Join an untrusted relative path to `root`, refusing escapes and symlinked components."""
+    norm = safe_relpath(rel)
+    root = Path(root).resolve()
+    cur = root
+    for part in [p for p in norm.split("/") if p and p != "."]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise PermissionError(f"path {rel!r} passes through a symlink ({cur})")
+    final = cur.resolve()
+    if final != root and root not in final.parents:
+        raise PermissionError(f"path {rel!r} escapes {root}")
+    return cur
 
 
 class WorktreeManager:
@@ -79,22 +110,27 @@ class WorktreeManager:
         return git(path, "rev-parse", "HEAD")
 
     def status_porcelain(self, path: Path) -> list[str]:
-        out = git(path, "status", "--porcelain", "--untracked-files=all", strip=False)
-        files = []
-        for line in out.splitlines():
-            if not line.strip():
+        """Changed/untracked paths, exactly as stored (NUL-delimited: no quoting, newlines or renames lost)."""
+        out = git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", strip=False)
+        entries = out.split("\0")
+        files: list[str] = []
+        i = 0
+        while i < len(entries):
+            e = entries[i]
+            i += 1
+            if len(e) < 4:
                 continue
-            name = line[3:]
-            if " -> " in name:  # rename: report both sides
-                old, new = name.split(" -> ", 1)
-                files += [old.strip().strip('"'), new.strip().strip('"')]
-            else:
-                files.append(name.strip().strip('"'))
+            code, name = e[:2], e[3:]
+            files.append(name)
+            if code[0] in "RC" or code[1] in "RC":  # rename/copy: next entry is the source path
+                if i < len(entries) and entries[i]:
+                    files.append(entries[i])
+                i += 1
         return files
 
     def changed_files(self, path: Path, base: str, head: str = "HEAD") -> list[str]:
-        out = git(path, "diff", "--name-only", f"{base}..{head}")
-        return [l for l in out.splitlines() if l.strip()]
+        out = git(path, "diff", "--name-only", "-z", "--no-renames", f"{base}..{head}", strip=False)
+        return [f for f in out.split("\0") if f]
 
     def diff(self, path: Path, base: str, head: str = "HEAD") -> str:
         return git(path, "diff", f"{base}..{head}")
@@ -108,22 +144,48 @@ class WorktreeManager:
         git(path, "commit", "-q", "--no-verify", "-m", message)
         return self.head(path)
 
-    def discard_uncommitted(self, path: Path) -> None:
-        git(path, "reset", "-q", "--hard", "HEAD")
+    def discard_uncommitted(self, path: Path, ref: str = "HEAD") -> None:
+        git(path, "reset", "-q", "--hard", ref)
         git(path, "clean", "-q", "-fd")
 
     def restore_paths(self, path: Path, files: list[str], ref: str) -> None:
-        """Revert specific files to `ref` (removing files that did not exist there)."""
+        """Revert specific files to `ref` (removing files that did not exist there).
+
+        Paths are untrusted (they come from worker-controlled git state): each must be relative, stay inside
+        the worktree after resolution, and must not pass through a symlink."""
+        root = Path(path).resolve()
         for f in files:
-            exists = subprocess.run(["git", "cat-file", "-e", f"{ref}:{f}"], cwd=str(path), capture_output=True).returncode == 0
+            target = safe_join(root, f)
+            exists = subprocess.run(["git", "cat-file", "-e", f"{ref}:{f}"], cwd=str(root), capture_output=True).returncode == 0
             if exists:
-                git(path, "checkout", ref, "--", f)
-            else:
-                p = path / f
-                if p.is_dir():
-                    shutil.rmtree(p, ignore_errors=True)
-                else:
-                    p.unlink(missing_ok=True)
+                git(root, "checkout", ref, "--", f)
+            elif target.is_symlink() or target.is_file():
+                target.unlink(missing_ok=True)
+            elif target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+
+    @contextmanager
+    def scratch_checkout(self, ref: str, scratch_root: Path) -> Iterator[Path]:
+        """Disposable detached checkout of exactly `ref` (validation never touches the task worktree)."""
+        scratch_root.mkdir(parents=True, exist_ok=True)
+        path = (scratch_root / f"v-{uuid.uuid4().hex[:10]}").resolve()
+        git(self.repo, "worktree", "add", "-q", "--detach", str(path), ref)
+        try:
+            yield path
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(path)], cwd=str(self.repo), capture_output=True)
+            shutil.rmtree(path, ignore_errors=True)
+
+    def prune_scratch(self, scratch_root: Path) -> int:
+        """Remove scratch checkouts left behind by a crash."""
+        n = 0
+        if scratch_root.exists():
+            for d in scratch_root.glob("v-*"):
+                subprocess.run(["git", "worktree", "remove", "--force", str(d)], cwd=str(self.repo), capture_output=True)
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+        subprocess.run(["git", "worktree", "prune"], cwd=str(self.repo), capture_output=True)
+        return n
 
     def merge_into_integration(self, branch: str, message: str) -> str:
         integ = self.ensure_integration()
@@ -143,15 +205,15 @@ class WorktreeManager:
             return False
         return True
 
-    def promote(self) -> str:
-        """Fast-forward/merge integration into the user's base branch (call only after approval)."""
+    def promote(self, sha: str) -> str:
+        """Merge exactly `sha` (the assessed integration commit) into the user's base branch (after approval)."""
         status = git(self.repo, "status", "--porcelain", "--untracked-files=no")
         if status:
             raise GitError("base checkout has uncommitted changes; refusing to promote")
         current = git(self.repo, "rev-parse", "--abbrev-ref", "HEAD")
         if current != self.base_branch:
             raise GitError(f"repo is on {current}, expected {self.base_branch}")
-        git(self.repo, "merge", "--no-ff", "-m", "orchestrator: promote integration", self.integration_branch)
+        git(self.repo, "merge", "--no-ff", "-m", f"orchestrator: promote integration {sha[:10]}", sha)
         return self.head(self.repo)
 
     def remove_task(self, project_id: str, task_id: str) -> None:

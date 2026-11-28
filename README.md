@@ -24,7 +24,7 @@ CLIs on your existing subscriptions.
 
 ```powershell
 cd agent-orchestrator
-py -m pytest -q                       # 62 offline tests (fake workers, simulated supervisor)
+py -m pytest -q                       # 76 offline tests (fake workers, simulated supervisor)
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
 py examples/verify_workers.py         # live: each worker does a tiny implement + read-only review
 py -m orchestrator demo               # offline end-to-end demo (deterministic scripted workers)
@@ -205,11 +205,11 @@ integration branch → supervisor marks the project complete.
 
 ## Independent audit
 
-Codex audited commit `5b2e9f0` read-only (`py examples/independent_audit.py codex`). It made 14 findings, all of which were confirmed. 12 are fixed with regression tests and 2 are open limitations. The disposition is in [docs/AUDIT.md](docs/AUDIT.md).
+Codex audits the orchestrator read-only (`py examples/independent_audit.py codex`). Each round's findings, and what was done about each one, are in [docs/AUDIT.md](docs/AUDIT.md). The one finding that stays open is host-side validation, which needs an OS sandbox.
 
 ## Tests
 
-`py -m pytest -q` runs 62 tests with no network and no CLIs. They cover:
+`py -m pytest -q` runs 76 tests (1 skipped on Windows without symlink permission) with no network and no CLIs. They cover:
 
 - the full correction loop
 - real concurrency

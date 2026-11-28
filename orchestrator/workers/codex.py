@@ -140,13 +140,17 @@ class CodexWorker(Worker):
             schema_path = str(tmp / "schema.json")
             Path(schema_path).write_text(json.dumps(req.output_schema), encoding="utf-8")
         on_kill = None
+        kill_argv = None
         timeout = req.timeout_s
         try:
             if self.wsl is None:
                 argv = self.build_argv(req, last_msg, schema_path)
             else:
                 await self._ensure_wsl_identity()
-                pidfile = str(tmp / f"run-{uuid.uuid4().hex[:8]}.pid")
+                # Durable location when available, so recovery can still find and kill the Linux group.
+                pid_dir = Path(req.proc_dir).resolve() if req.proc_dir else tmp
+                pid_dir.mkdir(parents=True, exist_ok=True)
+                pidfile = str(pid_dir / f"run-{uuid.uuid4().hex[:8]}.pid")
                 argv = self.build_wsl_argv(req, last_msg, schema_path, pidfile)
                 kill_argv = self.wsl.kill_command(self.wsl.linux(pidfile))
                 timeout = req.timeout_s + 30  # Linux-side timeout fires first; this is the backstop
@@ -156,7 +160,10 @@ class CodexWorker(Worker):
         except WslPathError as exc:
             shutil.rmtree(tmp, ignore_errors=True)
             return WorkerResult(worker=self.name, ok=False, error=str(exc))
-        extra = {"on_kill": on_kill} if on_kill else {}
+        extra: dict = {"on_kill": on_kill} if on_kill else {}
+        if req.proc_dir:
+            extra.update(proc_record=Path(req.proc_dir) / f"{uuid.uuid4().hex}.json", label=f"codex {req.task_id}",
+                         kill_argv=kill_argv if self.wsl is not None else None)
         proc = await run_process(argv, cwd=req.workdir, env=build_worker_env(self.sec), stdin_text=req.prompt,
                                  timeout_s=timeout, log_path=req.log_path, **extra)
         usage = TokenUsage()
@@ -195,6 +202,8 @@ class CodexWorker(Worker):
         timed_out = proc.timed_out or (self.wsl is not None and proc.returncode in (124, 137))
         failed = proc.returncode != 0 or timed_out or bool(errors and not message)
         shutil.rmtree(tmp, ignore_errors=True)
+        if self.wsl is not None and req.proc_dir:
+            Path(pidfile).unlink(missing_ok=True)
         return WorkerResult(
             worker=self.name,
             ok=not failed,
