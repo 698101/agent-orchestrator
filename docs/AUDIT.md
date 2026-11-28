@@ -43,3 +43,23 @@ below. Tests are in `tests/test_reaudit_fixes.py`.
 | R7 | high | `promote` didn't require a completed project, didn't take the lease, and merged the moving integration branch under a reusable approval. | **Fixed.** It requires `COMPLETED`, takes the lease, and merges exactly the recorded assessed SHA (`final_json.integration_head`). The approval key includes that SHA. Test: `test_promote_requires_completed_project_and_binds_sha` (a later commit on integration is not promoted). |
 | R8 | high | Git paths were parsed newline-delimited and quoted, so non-ASCII protected paths could be missed. | **Fixed.** `status --porcelain=v1 -z` (rename/copy source entries handled) and `diff --name-only -z --no-renames`. Test: `test_git_paths_with_quoting_and_renames` (`.github/workflows/ü.yml` is detected as protected). |
 | R9–R13 | medium | A review that never completed isn't a hard gate; corrective-round insertion isn't atomic; call-count reservations are memory-only; worker output is unbounded; `C:relative` is accepted. | **Not yet fixed** (out of scope for this round). |
+
+## Third audit of `94be992`
+
+Same auditor, prompt and method (136 s, worktree unchanged). Raw report: [`audit-codex-94be992.json`](audit-codex-94be992.json).
+**Verdict: not approved.** 1 critical, 5 high and 5 medium findings. Status: **recorded, not yet fixed.** No earlier fix
+was reported as broken. The new findings go deeper into the same areas.
+
+| # | Sev | Finding | Checked |
+|---|-----|---------|---------|
+| T1 | critical | Validation (and pytest run by workers) executes worker code on the host. Same open item as #1/R2. | Known |
+| T2 | high | Ordinary validation runs with the hidden files injected in the same checkout, so submission code could rewrite them before `verify_hidden` runs. Name matching then doesn't prove the original assertions ran. | Confirmed (same checkout, no content check) |
+| T3 | high | The integrity baseline is re-created on every start, so a config tampered with before a security halt becomes trusted on `resume`. | Confirmed (`IntegrityMonitor` baseline is in memory) |
+| T4 | high | Criterion ids aren't unique or reserved. A supervisor criterion named `hidden-acceptance`, or a duplicate id, can overwrite a failed result. | Confirmed (merge by `criterion_id`) |
+| T5 | high | Exhausted reviewer retries produce a low-severity report, so acceptance without a valid independent review is possible. The reviewer's `res.ok` isn't checked. | Confirmed (re-raised from medium R9) |
+| T6 | high | Validation processes have no process records. On POSIX they survive a crash, and Windows continues if job containment fails. | Confirmed |
+| T7 | medium | The WSL killer's `kill -KILL -- "-$p"` fails under dash (`/bin/sh`), so the process-group SIGKILL never happens. | **Reproduced:** exit code 2 under dash. TERM via `timeout` still works, which is why the cancel test passed. |
+| T8 | medium | Corrective-round tasks aren't inserted atomically (open R10). | Known |
+| T9 | medium | Supervisor-call slots aren't reserved (open R11). | Known |
+| T10 | medium | No checkpoint after the reviewer finishes, so a crash during review checks re-runs the review. | Confirmed |
+| T11 | medium | Worker output is unbounded (open R12). | Known |

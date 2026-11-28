@@ -1,0 +1,74 @@
+{
+  "commit": "94be992",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "Found exploitable isolation and acceptance-check bypasses, plus recovery and budget defects. Read README.md, orchestrator/, and tests/ without modifying files. Full tests were not run: the available Python lacks pydantic, and the tests write files. Confirmed the WSL kill-command incompatibility with the local /bin/sh.",
+  "issues": [
+    {
+      "severity": "critical",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.run_command and Validator.verify_hidden execute worker-controlled Python on the host with the orchestrator user's filesystem and network permissions. A submitted conftest.py or imported application module can modify .orch/state.db, approvals, budget records, other worktrees, or orchestrator code, and read credential files. Scrubbing environment variables does not prevent these operations. ClaudeCodeWorker.build_argv also permits pytest execution without an OS sandbox, exposing this escape during implementation.",
+      "suggestion": "Run validation and worker-invoked tests in an OS-enforced sandbox with no network, credentials, shared git metadata, or writable orchestrator controls."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.evaluate injects hidden files before running ordinary submission-controlled validation. Those commands can rewrite the hidden tests to passing functions with the same names. verify_hidden then computes expected names from the original strings but executes the modified files. Matching JUnit names therefore does not prove that the original acceptance assertions ran. This bypass remains possible even if validation is confined to its scratch directory.",
+      "suggestion": "Run hidden validation in a fresh checkout after ordinary validation, expose immutable original hidden files, and verify their contents before execution."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator.__init__ creates a new integrity baseline from current files on every invocation. _post_run_checks detects tampering but neither restores controls nor persists their trusted hashes. After a worker changes a monitored config and triggers a security halt, CLI resume loads that modified config and accepts it as the new baseline. A changed budget, approval policy, or live-supervisor setting can therefore become effective simply by resuming.",
+      "suggestion": "Persist trusted control hashes and a durable tampering state. Verify controls before loading executable configuration on resume, and require explicit reconciliation of detected changes."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._run_attempt replaces criterion results by criterion_id when adding review/security results. Plan validation does not require unique IDs or reserve 'hidden-acceptance'. A supervisor-supplied review_approved criterion named 'hidden-acceptance' removes a failed hidden-test result and replaces it with a passing review result. Duplicate IDs can similarly erase failed command criteria, allowing the deterministic ACCEPT gate to approve failing work.",
+      "suggestion": "Reject duplicate criterion IDs, reserve internal criterion identifiers, and keep hidden-test results separate from supervisor-defined results."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._review returns a report with only a low-severity issue after two invalid reviewer responses. _enforce_invariants accepts that report when the plan omits review_approved, and MockSupervisor.assess_task also treats it as acceptable because it has no high/critical issues. The invariant additionally permits a missing review when reviewer is None and never checks the review worker's res.ok. Work can therefore be accepted without a successfully completed independent review.",
+      "suggestion": "Require a successful, schema-valid independent review as an unconditional acceptance invariant. Represent exhausted review retries as a blocking failure, not a low-severity report."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.run_command and Validator.verify_hidden call run_process without proc_record. On POSIX, run_process starts a new session, so an orchestrator crash leaves validation processes alive and reap_orphans cannot discover them. resume then prunes their checkout and launches validation again while the old process may still be running and writing. The Windows path also continues if Job Object containment fails.",
+      "suggestion": "Durably register validation processes, reap them before pruning or resuming, and fail closed when required process containment cannot be established."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/wsl.py",
+      "description": "_KILLER, used by WslRuntime.kill_command, invokes `kill -KILL -- \"-$p\"` through `sh`. With dash, the shell builtin rejects this syntax with 'Illegal number: -'. The script suppresses that error and exits successfully, so the intended process-group SIGKILL does not happen. TERM-resistant descendants can outlive cancellation and overlap resumed work; recovery then deletes their process record.",
+      "suggestion": "Use an explicitly selected kill executable with supported process-group syntax, check its result, and verify process-group termination before deleting recovery records."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._schedule persists a new project round and each corrective task in separate commits. Although _final_assessment saves the decision in final_json, resume never replays its new_tasks. A crash after set_round but before all add_task calls loses some or all corrective tasks. For MockSupervisor, advancing to round 2 before inserting fix-project-r1 also prevents that correction from being proposed again.",
+      "suggestion": "Persist the project decision, round increment, and complete corrective-task batch atomically, or record and replay unapplied project decisions idempotently."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/budget.py",
+      "description": "BudgetManager.check_before reserves dollars and tokens but not supervisor-call slots. With max_supervisor_calls=1 and no completed calls, two concurrent checks both pass while the first request is in flight. Parallel task assessments can exceed the configured hard call limit.",
+      "suggestion": "Reserve supervisor-call slots alongside cost and tokens, include outstanding reservations in the limit check, and release or settle each reservation when its request finishes."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "description": "Orchestrator._review records worker usage before checking reviewer mutations and control integrity, but the REVIEWED checkpoint is written only after _review returns. A crash during those checks leaves the attempt VALIDATED despite a completed, charged reviewer run. Resume invokes the reviewer again. This is the same recovery gap addressed for implementers by WORKED, but reviews have no equivalent checkpoint.",
+      "suggestion": "Persist the completed review worker result before post-run checks and resume those checks from a dedicated review-result checkpoint."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/base.py",
+      "description": "run_process captures complete stdout and stderr with communicate() before sanitization or size limits are applied. Worker-controlled tests can continuously print until the orchestrator exhausts memory; codex and Claude parsing similarly process uncapped raw output. max_output_chars therefore does not enforce the advertised output bound.",
+      "suggestion": "Read output incrementally with bounded buffers and a total-output limit, terminating the process when the limit is exceeded."
+    }
+  ]
+}
