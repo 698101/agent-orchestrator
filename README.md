@@ -24,7 +24,7 @@ CLIs on your existing subscriptions.
 
 ```powershell
 cd agent-orchestrator
-py -m pytest -q                       # 146 tests: orchestration logic + adversarial tests on the real sandbox
+py -m pytest -q                       # 165 tests: orchestration logic + adversarial tests on the real sandbox
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
 py -m orchestrator sandbox setup      # one-time: install the offline pytest toolchain into the WSL sandbox
 py -m orchestrator sandbox doctor     # verifies isolation limits are ACTUALLY enforced (fails closed if not)
@@ -174,6 +174,10 @@ If it reached Claude Code, Claude Code would switch from subscription billing to
 - The project is suspended (`suspended_budget`) **before** any request whose estimate would cross `suspend_fraction` of the limit. There is a warning event at `warn_fraction`.
 - `max_worker_runs` is a hard iteration cap across implement and review runs.
 - Worker CLI usage is logged as non-billable. The "notional" list-price figure Claude Code reports is kept for visibility only.
+- **Durable spend reservations (V8)**: before any paid supervisor request, its conservative maximum cost is
+  reserved atomically in SQLite and marked `dispatched` before it is sent. Success settles it to the actual
+  usage. A timeout, connection error, crash or missing usage keeps the full amount as `uncertain` spend until
+  `orch reconcile <id> --actual-usd X --evidence ...` closes it. Retries always need a new reservation. `orch reservations` lists them.
 - **Supervisor calls are reserved for judgement** (`supervisor.routine_local_decisions`, default on). Routine
   corrections (failed tests, blocking review issues) are decided locally with deterministic corrective
   instructions, so Codex and Claude iterate without a supervisor call. The supervisor is consulted for the plan,
@@ -225,13 +229,17 @@ hidden tests fail → independent reviewer flags two high-severity issues → su
 corrective instructions → attempt 2 passes → reviewer approves → merge → project acceptance on the
 integration branch → supervisor marks the project complete.
 
+## Operations
+
+Activating Fable with a $25 budget and launching the first supervised project: see [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
 ## Independent audit
 
 Codex audits the orchestrator read-only (`py examples/independent_audit.py codex`). Each round's findings, and what was done about each one, are in [docs/AUDIT.md](docs/AUDIT.md). The one finding that stays open is host-side validation, which needs an OS sandbox.
 
 ## Tests
 
-`py -m pytest -q` runs 146 tests (1 skipped on Windows without symlink permission). Orchestration-logic tests use fake workers on the gated host backend; the security suites (`test_sandbox_security`, `test_acceptance_integrity`, `test_global_registry`, `test_release_e2e`) run hostile code in the REAL WSL sandbox and check its effects from outside. There is no network and no paid API; the CLIs. They cover:
+`py -m pytest -q` runs 165 tests (1 skipped on Windows without symlink permission; junctions are tested instead). Orchestration-logic tests use fake workers on the gated host backend; the security suites (`test_sandbox_security`, `test_acceptance_integrity`, `test_global_registry`, `test_release_e2e`) run hostile code in the REAL WSL sandbox and check its effects from outside. There is no network and no paid API; the CLIs. They cover:
 
 - the full correction loop
 - real concurrency

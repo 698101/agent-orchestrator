@@ -242,3 +242,25 @@ def test_git_paths_with_quoting_and_renames(tmp_path):
     assert ".github/workflows/\u00fc.yml" in changed and {"a.txt", "b.txt"} <= changed
     from orchestrator.security import protected_changes
     assert protected_changes(sorted(changed), [".github/workflows/**"]) == [".github/workflows/\u00fc.yml"]
+
+
+def test_safe_join_refuses_windows_junctions(tmp_path):
+    """Junctions need no special privilege on Windows (unlike symlinks), so a worker could create one; the
+    containment check must refuse to follow it."""
+    if os.name != "nt":
+        pytest.skip("Windows junctions only")
+    outside = tmp_path.parent / f"junction-target-{os.getpid()}"
+    outside.mkdir(exist_ok=True)
+    (outside / "victim.txt").write_text("must survive")
+    root = tmp_path / "root"
+    root.mkdir()
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "junc"), str(outside)], capture_output=True)
+    assert r.returncode == 0, r.stderr
+    with pytest.raises(PermissionError):
+        safe_join(root, "junc/victim.txt")
+    from orchestrator.worktree import WorktreeManager
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    wt = WorktreeManager.__new__(WorktreeManager)
+    with pytest.raises(PermissionError):
+        wt.restore_paths(root, ["junc/victim.txt"], "HEAD")
+    assert (outside / "victim.txt").read_text() == "must survive"

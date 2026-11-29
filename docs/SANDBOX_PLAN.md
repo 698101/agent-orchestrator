@@ -52,7 +52,7 @@ cleared, and there is no network interface except loopback.
 | **Hidden acceptance via the trusted harness** (`Validator.verify_hidden`, `wsl-sandbox` backend) | two separate sandboxes: the submission's RPC server, and the harness holding the hidden tests. The orchestrator's broker relays only bounded JSON messages between them. | **Trusted** (`CriterionResult.trusted=True`). Assertions, expected values and the verdict never share a process, filesystem or namespace with submission code. | release acceptance of untrusted code |
 | Ordinary command criteria (the submission's own pytest suite) | one sandbox | **Untrusted evidence**: the submission produces it and could fake its exit code. Used as feedback and review input, never as the acceptance verdict. | development signal |
 | Claude's own test runs (`orchestrator/sandbox/worker_test.py`, the only shell command Claude may run) | one sandbox | advisory to the agent | agent inner loop |
-| Codex's own test runs | Codex's vendor sandbox (`--sandbox workspace-write`: no network, writes confined to the worktree), inside a dedicated cgroup scope (`orch-wrk-*`) | advisory. **Weaker:** Codex's sandbox allows *reads* across the WSL filesystem. | agent inner loop |
+| Codex's own test runs | Codex's vendor sandbox (`--sandbox workspace-write`: no network for commands, writes confined to the worktree) inside an outer bubblewrap mount namespace (Windows drives, Linux home except `~/.codex`, `/run` and `/tmp` hidden) inside a dedicated cgroup scope (`orch-wrk-*`) | advisory. **Weaker than the validation sandbox:** the Codex process has network access and can read the read-only Linux system and `~/.codex`. | agent inner loop |
 | `host` backend (`sandbox.backend = "host"`) | Windows host, no isolation | **Never trusted.** Gated by approval `unsafe_host_validation`, and cannot satisfy `require_strong_isolation`. | trusted workloads and the orchestration-logic test suite only |
 
 **Not claimed:** arbitrary Python can't be validated safely *in-process*. The trusted harness works because the
@@ -79,13 +79,20 @@ state folder:
 
 ## Remaining limitations
 
-- **WSL is the trust anchor.** The sandbox runs as the Linux user `boss1000` in user namespaces. It isn't a VM. A
-  kernel or bwrap escape would reach that user's WSL files, including `~/.codex`.
+- **This is not a VM.** The sandbox is Linux user/mount/PID/net namespaces plus cgroups, running as the Linux user
+  `boss1000`. It is suitable for controlled development, but it must **not** be treated as equivalent to a
+  dedicated virtual machine: a kernel or bubblewrap escape would reach that user's WSL files, including `~/.codex`.
 - **No CPU quota** (the controller isn't delegated). The wall-clock limit bounds CPU time.
 - **Linux-only validation.** Code under test must run on Linux (fine for the planned Python quant stack).
 - **Hidden-test expressiveness.** The interface carries plain data only; richer objects need explicit adapters.
-- **Codex's command sandbox** is vendor-provided and allows reads of the WSL filesystem (no network, writes confined
-  to the worktree). Codex's work is still validated by the trusted harness before acceptance.
+- **Codex (residual risk).** The Codex process needs network access and its login, so it can't use the validation
+  sandbox. It runs with account connectors and plugins switched off, inside a mount namespace that hides Windows
+  drives, the Linux home (except `~/.codex`), `/run` and `/tmp` (verified by `tests/test_codex_isolation.py`). It
+  can still read the read-only Linux system and `~/.codex`, including history from your other Codex sessions.
+  Its output is never trusted without the harness verdict and an independent review.
+- **Accepted for the initial controlled development release** (by the project owner): Linux-only validation,
+  plain-data hidden-test interfaces, no CPU quota (time, memory and process limits enforced), the skipped
+  symlink test (junctions are verified to fail safely instead), and no network during sandboxed validation.
 - **Toolchain.** pytest and its pure-Python dependencies are copied from this machine's Python
   (`orch sandbox setup`, no network). Projects that need compiled dependencies (numpy etc.) will need a toolchain
   built with network access, which is an explicit, separate step.

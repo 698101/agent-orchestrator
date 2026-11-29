@@ -35,7 +35,7 @@ from ..models import (
     TokenUsage,
 )
 from ..prompts import SUPERVISOR_SYSTEM, supervisor_user
-from .base import Supervisor, SupervisorDisabled, SupervisorError
+from .base import Supervisor, SupervisorDisabled, SupervisorError, SupervisorUnavailable
 from .mock import MockSupervisor
 
 M = TypeVar("M", bound=BaseModel)
@@ -132,7 +132,9 @@ class LiveAnthropicTransport(Transport):  # pragma: no cover - never exercised w
             import anthropic  # type: ignore
         except ImportError as exc:
             raise SupervisorDisabled("`pip install anthropic` to use the live supervisor") from exc
-        self._client = anthropic.AsyncAnthropic(api_key=key)
+        # max_retries=0: the SDK must never silently resend a request that may already have been billed.
+        # A retry is always a NEW request with its own durable budget reservation (audit V8).
+        self._client = anthropic.AsyncAnthropic(api_key=key, max_retries=0, timeout=cfg.request_timeout_s)
 
     async def send(self, op: str, request: dict, context: BaseModel) -> dict:
         resp = await self._client.beta.messages.create(**request)
@@ -176,22 +178,33 @@ class AnthropicSupervisor(Supervisor):
 
     async def _call(self, op: str, payload: dict, out_model: type[M], context: BaseModel) -> M:
         request = self.build_request(op, payload, strict_schema(out_model))
-        system_text = "".join(b["text"] for b in request["system"])
-        est = self.budget.estimate(self.cfg.model, system_text + request["messages"][0]["content"],
-                                   cached_prefix_chars=len(system_text) if self.cfg.prompt_caching else 0,
-                                   max_output_tokens=self.cfg.max_tokens)
-        self.budget.check_before(est, source="supervisor")  # raises BudgetExceeded -> project suspends
+        # Conservative MAXIMUM cost (every request byte as a token at the cache-write rate, full max_tokens,
+        # plus a worst-case fallback run), durably reserved before anything is sent.
+        est = self.budget.max_cost(self.cfg.model, request)
+        rid = self.budget.reserve(est, source=f"supervisor:{op}")  # BudgetExceeded -> project suspends
+        try:
+            self.budget.mark_dispatched(rid)  # committed BEFORE transmission
+        except BaseException:
+            self.budget.release_unsent(rid)
+            raise
         try:
             resp = await self.transport.send(op, request, context)
-        finally:
-            self.budget.release(est)
-        u = resp.get("usage") or {}
+        except BaseException as exc:  # timeout, connection error, cancellation, Ctrl-C: may have been billed
+            self.budget.mark_uncertain(rid, f"{type(exc).__name__}: {exc}")
+            if isinstance(exc, Exception):
+                raise SupervisorUnavailable(f"supervisor request outcome uncertain ({type(exc).__name__}); "
+                                            f"${est.usd:.4f} kept as spent until reconciled") from exc
+            raise
+        u = resp.get("usage") if isinstance(resp, dict) else None
+        if not isinstance(u, dict) or "input_tokens" not in u or "output_tokens" not in u:
+            self.budget.mark_uncertain(rid, "response carried no usage")
+            raise SupervisorUnavailable("supervisor response had no usage data; reservation kept as spent")
         usage = TokenUsage(input_tokens=int(u.get("input_tokens") or 0), output_tokens=int(u.get("output_tokens") or 0),
                            cache_read_tokens=int(u.get("cache_read_input_tokens") or 0),
                            cache_write_tokens=int(u.get("cache_creation_input_tokens") or 0))
         model = resp.get("model") or self.cfg.model
-        self.budget.record(f"supervisor:{op}", model, usage, billable=True, simulated=self.transport.simulated,
-                           note=f"estimate ${est.usd:.4f}")
+        self.budget.settle(rid, f"supervisor:{op}", model, usage, simulated=self.transport.simulated,
+                           response_id=resp.get("id"), note=f"max ${est.usd:.4f}")
         stop = resp.get("stop_reason")
         if stop == "refusal":
             raise SupervisorError(f"supervisor refused {op}: {resp.get('stop_details')}")

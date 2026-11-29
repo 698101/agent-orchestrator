@@ -58,6 +58,7 @@ class AnthropicSupervisorConfig(_Cfg):
     prompt_caching: bool = True
     context_token_budget: int = 60_000  # evidence digest is compressed to fit this
     api_key_env: str = "ANTHROPIC_API_KEY"  # read only by the live transport, never passed to workers
+    request_timeout_s: float = 900.0  # live transport only; a timed-out request becomes UNCERTAIN spend
 
 
 class SupervisorConfig(_Cfg):
@@ -98,6 +99,9 @@ class WslConfig(_Cfg):
     codex_home: str | None = None  # default $HOME/.codex (existing subscription login is reused)
     mount_root: str = "/mnt/"  # drvfs automount root (wsl.conf [automount] root)
     linux_path: list[str] = Field(default_factory=lambda: ["/usr/local/bin", "/usr/bin", "/bin"])
+    # Run the worker inside an outer bubblewrap mount namespace: Windows drives, the Linux home (except the
+    # worker's own login dir) and /run are hidden; only the worktree and its git metadata are bound in.
+    isolate_filesystem: bool = True
 
 
 class CodexWorkerConfig(_Cfg):
@@ -105,6 +109,11 @@ class CodexWorkerConfig(_Cfg):
     runtime: Literal["native", "wsl"] = "native"
     executable: str = "codex"  # native runtime only
     model: str | None = None
+    # Codex features switched off for orchestrated runs (connectors, browser/computer use, plugins, memories...).
+    disabled_features: list[str] = Field(default_factory=lambda: [
+        "apps", "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use",
+        "in_app_browser", "in_app_local_automation", "image_generation", "memories", "plugins", "remote_plugin",
+        "plugin_sharing", "skill_mcp_dependency_install", "hooks", "goals"])
     wsl: WslConfig = Field(default_factory=WslConfig)
     # Shown to Codex instead of workers.test_command_hint when running in WSL (Windows `py` is not on its PATH).
     wsl_test_command_hint: str = ("python3 -m pytest -q (if pytest is unavailable, skip running tests; "

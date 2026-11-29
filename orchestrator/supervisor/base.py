@@ -15,6 +15,14 @@ class SupervisorDisabled(SupervisorError):
     pass
 
 
+from ..workers.base import WorkerUnavailable  # noqa: E402
+
+
+class SupervisorUnavailable(WorkerUnavailable):
+    """The supervisor could not be reached or its outcome is uncertain. Resumable (project pauses as
+    worker_unavailable); the request's budget reservation is kept as spent until reconciled."""
+
+
 class Supervisor(ABC):
     name: str = "supervisor"
 

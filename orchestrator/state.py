@@ -91,6 +91,22 @@ CREATE TABLE IF NOT EXISTS ledger (
     simulated INTEGER DEFAULT 0,
     note TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS api_reservations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    source TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,          -- reserved | dispatched | settled | uncertain | released | reconciled
+    reserved_usd REAL NOT NULL,
+    reserved_tokens INTEGER NOT NULL,
+    actual_usd REAL,
+    owner_pid INTEGER,
+    owner_created INTEGER,
+    response_id TEXT,
+    note TEXT DEFAULT '',
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS control_hashes (
     path TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL,
@@ -335,6 +351,93 @@ class StateStore:
         return self._exec(
             "SELECT COUNT(*) FROM ledger WHERE project_id=? AND source LIKE ?", (pid, source_prefix + "%")
         ).fetchone()[0]
+
+    # ------------------------------------------------------------ API spend reservations (V8)
+
+    OUTSTANDING = ("reserved", "dispatched", "uncertain")
+
+    def reserve_api(self, pid: str | None, *, rid: str, source: str, model: str, usd: float, tokens: int,
+                    owner_pid: int, owner_created: int | None, limit_usd: float, limit_tokens: int,
+                    max_calls: int, call_prefix: str = "supervisor") -> dict:
+        """Atomically admit a reservation: settled spend + every outstanding reservation + this one must stay
+        within the limits. BEGIN IMMEDIATE serialises concurrent reservers (coroutines and processes)."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            led = self.conn.execute(
+                "SELECT COALESCE(SUM(cost_usd),0), COALESCE(SUM(input_tokens+output_tokens+cache_read_tokens+"
+                "cache_write_tokens),0) FROM ledger WHERE project_id IS ? AND billable=1", (pid,)).fetchone()
+            out = self.conn.execute(
+                "SELECT COALESCE(SUM(reserved_usd),0), COALESCE(SUM(reserved_tokens),0), COUNT(*) FROM api_reservations "
+                "WHERE project_id IS ? AND status IN (?,?,?)", (pid, *self.OUTSTANDING)).fetchone()
+            calls = self.conn.execute("SELECT COUNT(*) FROM ledger WHERE project_id IS ? AND source LIKE ?",
+                                      (pid, call_prefix + "%")).fetchone()[0] + out[2]
+            committed_usd = led[0] + out[0]
+            committed_tok = led[1] + out[1]
+            snapshot = {"settled_usd": led[0], "outstanding_usd": out[0], "committed_usd": committed_usd,
+                        "calls": calls}
+            if calls >= max_calls:
+                self.conn.execute("ROLLBACK")
+                return {"ok": False, "reason": f"supervisor call limit reached ({calls}/{max_calls})", **snapshot}
+            if committed_usd + usd > limit_usd:
+                self.conn.execute("ROLLBACK")
+                return {"ok": False, "reason": (f"reservation ${usd:.4f} would exceed the limit: settled "
+                                                f"${led[0]:.4f} + outstanding/uncertain ${out[0]:.4f} "
+                                                f"+ ${usd:.4f} > ${limit_usd:.4f}"), **snapshot}
+            if committed_tok + tokens > limit_tokens:
+                self.conn.execute("ROLLBACK")
+                return {"ok": False, "reason": f"token limit: {committed_tok + tokens} > {limit_tokens}", **snapshot}
+            now = utcnow()
+            self.conn.execute(
+                "INSERT INTO api_reservations (id, project_id, source, model, status, reserved_usd, reserved_tokens,"
+                " owner_pid, owner_created, created, updated) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, pid, source, model, "reserved", usd, tokens, owner_pid, owner_created, now, now))
+            self.conn.execute("COMMIT")
+            return {"ok": True, **snapshot, "committed_usd": committed_usd + usd}
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def set_reservation(self, rid: str, status: str, *, expect: tuple[str, ...] | None = None, **fields) -> bool:
+        """Transition a reservation; with `expect`, only from those states (returns False otherwise)."""
+        cols = {"status": status, "updated": utcnow(), **fields}
+        sql = f"UPDATE api_reservations SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?"
+        params = [*cols.values(), rid]
+        if expect:
+            sql += f" AND status IN ({','.join('?' for _ in expect)})"
+            params += list(expect)
+        return self._exec(sql, params).rowcount == 1
+
+    def settle_reservation(self, rid: str, ledger_row: dict, actual_usd: float, response_id: str | None) -> bool:
+        """Record actual usage and close the reservation in ONE transaction (never double counted)."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self.conn.execute(
+                "UPDATE api_reservations SET status='settled', actual_usd=?, response_id=?, updated=? "
+                "WHERE id=? AND status IN ('dispatched','uncertain')", (actual_usd, response_id, utcnow(), rid))
+            if cur.rowcount != 1:
+                self.conn.execute("ROLLBACK")
+                return False
+            pid = self.conn.execute("SELECT project_id FROM api_reservations WHERE id=?", (rid,)).fetchone()[0]
+            row = {"ts": utcnow(), **ledger_row}
+            cols = ", ".join(["project_id", *row.keys()])
+            self.conn.execute(f"INSERT INTO ledger ({cols}) VALUES ({', '.join('?' for _ in range(len(row) + 1))})",
+                              (pid, *row.values()))
+            self.conn.execute("COMMIT")
+            return True
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def reservation(self, rid: str) -> sqlite3.Row | None:
+        return self._exec("SELECT * FROM api_reservations WHERE id=?", (rid,)).fetchone()
+
+    def reservations(self, pid: str | None = None, statuses: tuple[str, ...] | None = None) -> list[sqlite3.Row]:
+        rows = list(self._exec("SELECT * FROM api_reservations ORDER BY created, rowid"))
+        return [r for r in rows if (pid is None or r["project_id"] == pid) and (statuses is None or r["status"] in statuses)]
+
+    def outstanding_usd(self, pid: str | None) -> float:
+        return self._exec("SELECT COALESCE(SUM(reserved_usd),0) FROM api_reservations WHERE project_id IS ? AND "
+                          "status IN (?,?,?)", (pid, *self.OUTSTANDING)).fetchone()[0]
 
     # ------------------------------------------------------------ trusted controls
 

@@ -192,6 +192,45 @@ def cmd_budget(args) -> None:
               f"${r['cost_usd']:.4f} {'SIM' if r['simulated'] else ''} {r['note']}")
 
 
+def _fmt_usd(v) -> str:
+    return "-" if v is None else f"${v:.4f}"
+
+
+def cmd_reservations(args) -> None:
+    store = _store(args)
+    pid = _pid(store, args.project)
+    rows = store.reservations(pid)
+    for r in rows:
+        print(f"{r['id']}  {r['status']:<10} {r['source']:<26} reserved=${r['reserved_usd']:.4f} "
+              f"actual={_fmt_usd(r['actual_usd'])} "
+              f"{r['note'] or ''}")
+    unc = [r for r in rows if r["status"] == "uncertain"]
+    print(f"\n{len(unc)} uncertain reservation(s), ${sum(r['reserved_usd'] for r in unc):.4f} counted as spent "
+          "until reconciled (`orch reconcile <id> --actual-usd X --evidence ...`)")
+
+
+def cmd_reconcile(args) -> None:
+    """Close an UNCERTAIN supervisor charge with verified billing data or explicit human approval."""
+    import getpass
+    from .budget import BudgetManager
+    store = _store(args)
+    matches = [r for r in store.reservations(None, ("uncertain",)) if r["id"].startswith(args.id)]
+    if len(matches) != 1:
+        sys.exit(f"{len(matches)} uncertain reservations match {args.id!r}; give a unique id")
+    r = matches[0]
+    if not args.evidence.strip():
+        sys.exit("--evidence is required (billing record / invoice line / console usage entry)")
+    print(f"Reservation {r['id']} ({r['source']}): reserved ${r['reserved_usd']:.4f}, note: {r['note']}")
+    print(f"Record actual charge ${args.actual_usd:.4f} based on: {args.evidence}")
+    if not args.yes:
+        if not sys.stdin.isatty() or input("Confirm reconciliation? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("not reconciled")
+    cfg = load_config(_config_path(Path(args.repo).resolve(), getattr(args, "config", None)))
+    BudgetManager(cfg.budget, store, r["project_id"]).reconcile(
+        r["id"], args.actual_usd, evidence=args.evidence, approver=args.approver or getpass.getuser())
+    print("reconciled")
+
+
 def cmd_promote(args) -> None:
     orch = _orch(args)
     pid = _pid(orch.store, args.project)
@@ -292,6 +331,12 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("deny", help="deny a pending operation"); repo_args(p); p.add_argument("id", type=int)
     p.set_defaults(fn=lambda a: cmd_decide(a, False))
     p = sub.add_parser("budget", help="show the cost/token ledger"); repo_args(p); p.set_defaults(fn=cmd_budget)
+    p = sub.add_parser("reservations", help="list supervisor API spend reservations (incl. uncertain)")
+    repo_args(p); p.set_defaults(fn=cmd_reservations)
+    p = sub.add_parser("reconcile", help="close an uncertain supervisor charge (verified billing / human approval)")
+    repo_args(p, False); p.add_argument("id"); p.add_argument("--actual-usd", type=float, required=True)
+    p.add_argument("--evidence", required=True); p.add_argument("--approver", default=None)
+    p.add_argument("--yes", action="store_true"); p.set_defaults(fn=cmd_reconcile)
     p = sub.add_parser("promote", help="merge the integration branch into the base branch (approval required)")
     repo_args(p); p.add_argument("--no-interactive", action="store_true"); p.set_defaults(fn=cmd_promote)
     p = sub.add_parser("trust-controls", help="re-trust orchestrator code/config after reviewing changes")

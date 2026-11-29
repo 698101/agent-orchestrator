@@ -37,7 +37,8 @@ CHILD = textwrap.dedent(r'''
                              creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | NEW_PROCESS_GROUP
         from orchestrator.registry import process_created
         reg.register("win", label="escaped", pid=p.pid, created=process_created(p.pid))
-        open(out, "w").write(json.dumps({"pid": p.pid}))
+        open(out + ".tmp", "w").write(json.dumps({"pid": p.pid}))
+        os.replace(out + ".tmp", out)
         os._exit(9)
     if mode in ("wsl-orphan", "wsl-active"):
         from orchestrator.config import load_config
@@ -54,7 +55,9 @@ CHILD = textwrap.dedent(r'''
         async def go():
             t = asyncio.ensure_future(ex.run([(tar, ".")], ["python3", "main.py"], Limits(wall_s=900), toolchain=False))
             await asyncio.sleep(6)
-            open(out, "w").write(json.dumps({"entries": [e["kind"] for e in reg.entries()]}))
+            tmp = out + ".tmp"
+            open(tmp, "w").write(json.dumps({"entries": [e["kind"] for e in reg.entries()]}))
+            os.replace(tmp, out)
             if mode == "wsl-orphan":
                 os._exit(9)          # abrupt orchestrator death while the sandbox runs
             await t
@@ -72,11 +75,13 @@ def spawn_child(mode: str, *extra: str) -> tuple[subprocess.Popen, Path]:
 
 def wait_for(path: Path, timeout=60):
     t = time.monotonic()
-    while not path.exists():
-        if time.monotonic() - t > timeout:
-            raise TimeoutError(path)
-        time.sleep(0.2)
-    return json.loads(path.read_text())
+    while True:
+        try:
+            return json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):  # not there yet, or still being written
+            if time.monotonic() - t > timeout:
+                raise TimeoutError(path)
+            time.sleep(0.2)
 
 
 def test_windows_orphan_of_crashed_orchestrator_is_killed_from_another_state_dir(repo, cfg, scenario):
@@ -102,6 +107,7 @@ def test_windows_orphan_of_crashed_orchestrator_is_killed_from_another_state_dir
 @pytest.mark.skipif(not _available(), reason="isolated WSL sandbox not available")
 def test_wsl_sandbox_orphan_with_setsid_escapee_is_reaped_after_crash():
     marker = f"{700 + int(uuid.uuid4().int % 10_000) / 10_000:.4f}"
+    before = set(wsl("ls ~/.cache/orch/runs 2>/dev/null").split())
     child, out = spawn_child("wsl-orphan", marker)
     info = wait_for(out)
     child.wait(timeout=30)
@@ -116,7 +122,8 @@ def test_wsl_sandbox_orphan_with_setsid_escapee_is_reaped_after_crash():
     assert wsl(f"pgrep -fc 'slee[p] {marker}' || true") == "0", f"escapee survived (before reap: {survivors})"
     assert wsl("systemctl --user list-units --plain --no-legend 'orch-sbx-*' | grep -c running || true") == "0"
     assert [e for e in reg.entries() if e["owner"]["pid"] == child.pid] == []
-    assert wsl("ls ~/.cache/orch/runs 2>/dev/null | wc -l") == "0"  # the killed helper's scratch dir is removed too
+    after = set(wsl("ls ~/.cache/orch/runs 2>/dev/null").split())
+    assert after <= before, f"killed helper left scratch dirs: {after - before}"  # removed by the verified kill
 
 
 @pytest.mark.skipif(not _available(), reason="isolated WSL sandbox not available")

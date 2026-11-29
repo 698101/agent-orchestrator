@@ -291,6 +291,8 @@ class Orchestrator:
         store.request_pause(pid, False)
         store.set_project_status(pid, ProjectStatus.RUNNING)
         budget = BudgetManager(self.cfg.budget, store, pid)
+        for msg in budget.recover():  # reservations left by a crashed process: release unsent, keep uncertain
+            self.log(pid, "budget_recovery", msg)
         supervisor = self._supervisor(budget)
         try:
             available = await self.available_workers()

@@ -106,7 +106,7 @@ def test_adapter_refusal_and_invalid_output(tmp_path, scenario):
 
     class Garbage(SimulatedTransport):
         async def send(self, op, request, context):
-            return {"content": [{"type": "text", "text": '{"action": "rm -rf"}'}], "stop_reason": "end_turn", "usage": {}}
+            return {"content": [{"type": "text", "text": '{"action": "rm -rf"}'}], "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 5}}
 
     sup.transport = Garbage(MockSupervisor(SupervisorConfig()))
     with pytest.raises(SupervisorError):

@@ -53,8 +53,8 @@ def safe_join(root: Path, rel: str) -> Path:
     cur = root
     for part in [p for p in norm.split("/") if p and p != "."]:
         cur = cur / part
-        if cur.is_symlink():
-            raise PermissionError(f"path {rel!r} passes through a symlink ({cur})")
+        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            raise PermissionError(f"path {rel!r} passes through a symlink or junction ({cur})")
     final = cur.resolve()
     if final != root and root not in final.parents:
         raise PermissionError(f"path {rel!r} escapes {root}")

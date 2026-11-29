@@ -75,6 +75,22 @@ def git_env_for_worktree(workdir: str | Path, mount_root: str = "/mnt/") -> dict
     return env
 
 
+def fs_isolation_argv(home: str, rw: list[str], ro: list[str]) -> list[str]:
+    """Outer bubblewrap mount namespace for a WORKER process (Codex) that needs the network and its own login,
+    but nothing else of the user's machine. Read-only view of the Linux system; hidden: every Windows drive
+    (/mnt), the Linux home directory, /run (D-Bus, systemd and WSL-interop sockets), /tmp. Only the explicitly
+    listed paths are bound back in. The network namespace is shared (the worker must reach its API)."""
+    a = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+         "--tmpfs", "/mnt", "--tmpfs", "/run", "--tmpfs", "/tmp", "--tmpfs", home]
+    # DNS: in WSL /etc/resolv.conf -> /mnt/wsl/resolv.conf (bound back read-only; skipped if absent)
+    a += ["--ro-bind-try", "/mnt/wsl/resolv.conf", "/mnt/wsl/resolv.conf"]
+    for p in ro:
+        a += ["--ro-bind-try", p, p]
+    for p in rw:
+        a += ["--bind", p, p]
+    return a + ["--"]
+
+
 class WslRuntime:
     def __init__(self, cfg: WslConfig):
         self.cfg = cfg
@@ -133,7 +149,8 @@ class WslRuntime:
 
     def command(self, cmd: list[str], *, cwd_linux: str | None, timeout_s: float | None,
                 pidfile_linux: str | None, env_extra: dict[str, str] | None = None,
-                scope_unit: str | None = None) -> list[str]:
+                scope_unit: str | None = None, fs_rw: list[str] | None = None,
+                fs_ro: list[str] | None = None) -> list[str]:
         """argv for wsl.exe that runs `cmd` in Linux with an isolated env and a Linux-side timeout.
 
         With `scope_unit`, the process runs in its own transient systemd user scope (cgroup): every descendant,
@@ -145,6 +162,8 @@ class WslRuntime:
         inner = ["env", "-i", *[f"{k}={v}" for k, v in self.linux_env(env_extra).items()], *cmd]
         if timeout_s:
             inner = ["timeout", "-k", "15", f"{int(timeout_s)}s", *inner]
+        if fs_rw is not None:
+            inner = [*fs_isolation_argv(self.linux_env()["HOME"], fs_rw, fs_ro or []), *inner]
         if scope_unit:
             if not (scope_unit.startswith("orch-wrk-") and scope_unit.endswith(".scope")):
                 raise ValueError(f"bad scope unit {scope_unit!r}")

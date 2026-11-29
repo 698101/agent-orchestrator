@@ -93,9 +93,32 @@ class CodexWorker(Worker):
         wd = lx(req.workdir)
         args = codex_exec_args(self._sandbox(req), wd, lx(last_msg), lx(schema_path) if schema_path else None,
                                self.cfg.model)
-        return self.wsl.command([self.cfg.wsl.executable, *args], cwd_linux=wd, timeout_s=req.timeout_s,
-                                pidfile_linux=lx(pidfile) if pidfile else None, scope_unit=scope_unit,
-                                env_extra=git_env_for_worktree(req.workdir, self.cfg.wsl.mount_root))
+        genv = git_env_for_worktree(req.workdir, self.cfg.wsl.mount_root)
+        fs_rw = fs_ro = None
+        if self.cfg.wsl.isolate_filesystem:
+            home = self.wsl.linux_env()["HOME"]
+            codex_home = self.cfg.wsl.codex_home or f"{home}/.codex"
+            exch = lx(str(Path(last_msg).parent))
+            fs_rw = [wd, exch, codex_home]  # worktree, message/schema exchange dir, Codex login + session state
+            if "GIT_DIR" in genv:
+                fs_rw.append(genv["GIT_DIR"])  # this worktree's own git admin dir (index)
+            exe_dir = self.cfg.wsl.executable.rsplit("/", 1)[0]
+            fs_ro = [exe_dir, f"{home}/.local/lib/node_modules/@openai"]
+            if "GIT_DIR" in genv:
+                common = genv["GIT_DIR"].split("/.git/worktrees/")[0] + "/.git"
+                fs_ro.insert(0, common)  # shared objects/refs: read-only
+        args = [args[0], *self._feature_args(), *args[1:]]  # `exec --disable ... <exec args>`
+        return self.wsl.command([self.cfg.wsl.executable, *args], cwd_linux=wd,
+                                timeout_s=req.timeout_s, pidfile_linux=lx(pidfile) if pidfile else None,
+                                scope_unit=scope_unit, env_extra=genv, fs_rw=fs_rw, fs_ro=fs_ro)
+
+    def _feature_args(self) -> list[str]:
+        """Account-level ChatGPT apps/connectors, browser/computer use, plugins, memories and hooks are not needed
+        for orchestrated coding tasks: switch them off for these runs (the user's interactive Codex is unchanged)."""
+        out: list[str] = []
+        for f in self.cfg.disabled_features:
+            out += ["--disable", f]
+        return out
 
     async def _ensure_wsl_identity(self) -> None:
         if self.wsl is not None and self.wsl.needs_identity():
