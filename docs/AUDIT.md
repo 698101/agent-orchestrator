@@ -134,3 +134,26 @@ read-only Linux system (`/etc`, `/usr`, `/var`, `/opt`: no user secrets found th
 That includes its own login token and history from your other Codex sessions. Network access stays open because
 Codex must reach its API. Codex's code changes are never trusted: they are validated by the trusted harness and
 independently reviewed before acceptance.
+
+## Final audit of `0da7bf3` (release candidate 2)
+
+Prompt: [final_audit_prompt.md](final_audit_prompt.md), extended to cover V8 and Codex exposure. Raw report:
+[`audit-codex-0da7bf3.json`](audit-codex-0da7bf3.json). Codex ran the real helper and harness where it could; it had
+no Pydantic, pytest or systemd user bus inside its own sandbox.
+
+**Verdict: not approved.** 3 high and 7 medium findings, each with a concrete reproduction. Codex judged S1–S6, V8
+and the Codex exposure controls *partially* resolved because of these findings. All ten are fixed below. Tests are
+in `tests/test_final_audit_fixes.py` (16 tests), and each one reproduces the auditor's evidence.
+
+| # | Sev | Finding (Codex's evidence) | Fix |
+|---|-----|---------|-----|
+| A1 | high | `kill_unit` treated "systemd unreachable" as "verified empty": `{"op":"kill",...}` with no user bus returned `ok=true`, so the registry could drop a live scope's record. | `unit_state` raises `InspectionFailed` unless systemd answers. `unit_procs` returns `[]` only for an authoritative not-found or an inactive unit with no cgroup. `kill_unit` returns True only when emptiness is verified. The probe now also requires a reachable user bus. Reproduced: no bus → `ok=false`, the registry entry is kept (`KILL FAILED`) and the doctor fails with the exact error. |
+| A2 | high | The harness marked `async def` and generator tests **passed** without running their bodies. | They are reported as failed ("unsupported test type"), and any awaitable or generator returned by a test fails it. Tested on the host and the real sandbox. |
+| A3 | high | Codex's outer namespace had no PID namespace: `os.kill(outer_pid, 0)` succeeded, so it could signal other same-user WSL processes. | `fs_isolation_argv` adds `--unshare-pid` with a private `/proc` and `--unshare-ipc`. Reproduced: an outside sentinel gives `ProcessLookupError`, 3 processes are visible, and the sentinel survives. Live Codex implement and review still succeed. |
+| A4 | medium | `Validator()` silently defaulted to `HostExecutor`, so host execution bypassed the approval gate. | No default executor (it refuses). `HostExecutor` refuses to run unless `authorized=True`, which the engine sets only after the `unsafe_host_validation` approval. |
+| A5 | medium | When job creation failed, the child was launched **unsuspended** before containment was checked. | `run_process` and `spawn_endpoint` refuse before launching anything if a required job can't be created (tested: zero launches). |
+| A6 | medium | Review recovery restarted at try 1 (re-running a finished try 2), and REVIEWED evidence was reused after a config change. | Recovery resumes at the persisted try, and REVIEWED evidence is reused only when the full binding (commit, reviewer, config hash) matches. |
+| A7 | medium | Fallback pricing picked the "most expensive" model by output rate only. The counterexample reserved $0.21 against a possible $1.25 charge. | Each fallback is priced at its own rates (unknown models at the componentwise worst). Open-ended `"default"` routing is refused (it can't be bounded). Fallbacks are **off by default** and, when on, an explicit model list is sent. Counterexample: $13.13 reserved ≥ $1.25. |
+| A8 | medium | Native Codex runs didn't get the feature-disable flags. | The flags are applied in both builders and tested for native and WSL. |
+| A9 | medium | A 200 KB, 100,000-deep JSON reply raised `RecursionError` through the broker and crashed validation. | A linear nesting-depth check (limit 200) plus parser error trapping turn it into a protocol failure. On the real sandbox the hostile submission gets a failing, trusted verdict. |
+| A10 | medium | `git diff` of worker-created content was captured without a bound. | `git()` streams with an 8 MB cap and kills git beyond it (`GitOutputTooLarge`). The engine records a `submission_too_large` violation and escalates, never silently truncating. Submission bundles over 200 MB are rejected. |

@@ -25,12 +25,34 @@ def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", name)
 
 
-def git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True) -> str:
-    res = subprocess.run(["git", *GIT_ID, *args], cwd=str(cwd), capture_output=True, text=True,
-                         encoding="utf-8", errors="replace")
-    if check and res.returncode != 0:
-        raise GitError(f"git {' '.join(args)} failed in {cwd}: {res.stderr.strip() or res.stdout.strip()}")
-    return res.stdout.strip() if strip else res.stdout
+GIT_OUTPUT_LIMIT = 8_000_000  # bytes; worker-controlled content (diffs, file lists) never exceeds this in memory
+
+
+class GitOutputTooLarge(GitError):
+    """Git produced more output than the limit (e.g. a huge worker-created diff): rejected, never truncated."""
+
+
+def git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True, limit: int = GIT_OUTPUT_LIMIT) -> str:
+    """Run git with bounded output capture: reading stops and the process is killed past `limit` bytes."""
+    proc = subprocess.Popen(["git", *GIT_ID, *args], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    chunks, total = [], 0
+    while True:
+        chunk = proc.stdout.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            proc.kill()
+            proc.communicate()
+            raise GitOutputTooLarge(f"git {' '.join(args)[:80]} output exceeds {limit} bytes in {cwd}")
+        chunks.append(chunk)
+    err = proc.stderr.read(200_000)
+    proc.wait()
+    out = b"".join(chunks).decode("utf-8", errors="replace")
+    if check and proc.returncode != 0:
+        raise GitError(f"git {' '.join(args)} failed in {cwd}: "
+                       f"{err.decode('utf-8', 'replace').strip() or out.strip()[:2000]}")
+    return out.strip() if strip else out
 
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")

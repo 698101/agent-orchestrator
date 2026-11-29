@@ -119,7 +119,9 @@ class Validator:
         self.timeout_s = timeout_s
         self.scratch_dir = Path(scratch_dir) if scratch_dir else Path(tempfile.gettempdir()) / "orch-validate"
         from .sandbox.backend import BrokerLimits, HostExecutor, Limits
-        self.executor = executor or HostExecutor(sec, self.scratch_dir)
+        # No implicit default: executing submission code needs an explicit executor (and HostExecutor refuses to
+        # run unless explicitly authorised -- see sandbox/backend.py).
+        self.executor = executor
         self.limits = limits or Limits(wall_s=timeout_s)
         self.broker_limits = broker_limits or BrokerLimits(wall_s=timeout_s)
 
@@ -134,6 +136,8 @@ class Validator:
             if not (self.approve_unlisted and self.approve_unlisted(cmd)):
                 return ValidationResult(command=cmd, exit_code=None, passed=False,
                                         skipped_reason="command not in allowlist and not approved")
+        if self.executor is None:
+            raise SandboxUnavailable("no execution backend configured; refusing to run submission code")
         argv = [self.executor.python() if part == "{python}" else part for part in cmd]
         tar = tar_from_git(Path(cwd), self._bundle_dir() / f"{uuid.uuid4().hex}.tar")
         try:
@@ -210,6 +214,8 @@ class Validator:
         check, by name, that every expected test produced a passing verdict."""
         from .sandbox.backend import (SandboxUnavailable, broker, harness_files, server_files, tar_from_files,
                                       tar_from_git, top_level_packages)
+        if self.executor is None:
+            raise SandboxUnavailable("no execution backend configured; refusing to run submission code")
         expected = expected_hidden_tests(hidden)
         if not expected:
             return CriterionResult(criterion_id=HIDDEN_CRITERION, passed=False, detail="hidden files define no tests")

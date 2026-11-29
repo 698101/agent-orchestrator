@@ -194,7 +194,9 @@ def test_validation_processes_are_recorded_and_contained(tmp_path, monkeypatch):
     (tmp_path / "x.txt").write_text("x")
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A"], cwd=tmp_path, check=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"], cwd=tmp_path, check=True)
-    v = Validator(SecurityConfig(), scratch_dir=tmp_path / "scratch")
+    from orchestrator.sandbox.backend import HostExecutor
+    v = Validator(SecurityConfig(), scratch_dir=tmp_path / "scratch",
+                  executor=HostExecutor(SecurityConfig(), tmp_path / "scratch", authorized=True))
     res = run(v.run_command(["{python}", "-m", "pytest", "--version"], tmp_path))
     assert res.exit_code == 0
     assert seen["require_containment"] == (os.name == "nt")

@@ -54,7 +54,11 @@ class AnthropicSupervisorConfig(_Cfg):
     model: str = "claude-fable-5-2"
     max_tokens: int = 16000
     effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
-    use_refusal_fallbacks: bool = True
+    # Off by default: a server-side fallback can add a billed run on another model. When enabled, an EXPLICIT
+    # model list is sent (never the open-ended "default" routing) and every listed model is priced into the
+    # reservation at its own (componentwise worst-case) rates.
+    use_refusal_fallbacks: bool = False
+    fallback_models: list[str] = Field(default_factory=lambda: ["claude-opus-5-5"])
     prompt_caching: bool = True
     context_token_budget: int = 60_000  # evidence digest is compressed to fit this
     api_key_env: str = "ANTHROPIC_API_KEY"  # read only by the live transport, never passed to workers

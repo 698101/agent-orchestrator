@@ -19,6 +19,7 @@ from __future__ import annotations
 import builtins
 import importlib.abc
 import importlib.machinery
+import inspect
 import json
 import math
 import os
@@ -260,8 +261,17 @@ def _expand(fn):
 def _run_one(fn, kwargs) -> tuple[str, str]:
     if getattr(fn, "_orch_skip", None):
         return "skipped", fn._orch_skip
+    target = getattr(fn, "__func__", fn)
+    if inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target) or inspect.isgeneratorfunction(target):
+        # Their bodies would not run by calling them: never report an unexecuted test as passed.
+        return "failed", "unsupported test type (async/generator test bodies are not executed by this harness)"
     try:
-        fn(**kwargs)
+        result = fn(**kwargs)
+        if inspect.isawaitable(result) or inspect.isgenerator(result) or inspect.isasyncgen(result):
+            close = getattr(result, "close", None)
+            if close:
+                close()
+            return "failed", "test returned an awaitable/generator instead of running its assertions"
         return "passed", ""
     except Skipped as e:
         return "skipped", str(e)

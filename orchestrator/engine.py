@@ -57,7 +57,7 @@ from .state import StateStore
 from .supervisor import MockSupervisor, Supervisor, SupervisorError, build_supervisor
 from .validation import HIDDEN_CRITERION, Validator
 from .workers.base import Worker, WorkerUnavailable, reap_orphans
-from .worktree import GitError, WorktreeManager, git, safe_relpath
+from .worktree import GitError, GitOutputTooLarge, WorktreeManager, git, safe_relpath
 from .security import build_worker_env
 
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -570,7 +570,13 @@ class Orchestrator:
         if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.WORKED, AttemptPhase.IMPLEMENTED):
             self._check_pause(pid)
             ev.changed_files = self.wt.changed_files(path, base_sha, head)
-            ev.diff = self.wt.diff(path, base_sha, head)
+            try:
+                ev.diff = self.wt.diff(path, base_sha, head)
+            except GitOutputTooLarge as exc:
+                # Explicit rejection: a truncated diff could hide security-relevant changes from the scans.
+                ev.diff = ""
+                ev.security.append(SecurityFinding(kind="submission_too_large", detail=str(exc)))
+                self.log(pid, "security", f"{tid} attempt {n}: diff exceeds the evidence limit; escalating")
             for f in scan_for_live_trading(ev.diff):
                 if not gate.check("live_trading_code", f"{tid}/{n}/{f.detail[:40]}", f.detail):
                     ev.security.append(f)
@@ -592,11 +598,15 @@ class Orchestrator:
             self.store.update_attempt(pid, tid, n, phase=AttemptPhase.VALIDATED, evidence=ev)
 
         # ---------------- phase: independent review
-        if resume_phase == AttemptPhase.REVIEWED and ev.review is not None and ev.review.valid \
-                and ev.review.reviewed_sha and ev.review.reviewed_sha != head:
-            self.log(pid, "review_invalidated", f"{tid} attempt {n}: review was for {ev.review.reviewed_sha[:10]}, "
-                     f"implementation is {head[:10]}; reviewing again")
-            resume_phase = AttemptPhase.VALIDATED
+        if resume_phase == AttemptPhase.REVIEWED and ev.review is not None and ev.review.valid:
+            want = self._review_binding(spec, n, implementer, reviewer, ev, head)
+            have = {"reviewed_sha": ev.review.reviewed_sha, "reviewer": ev.review.reviewer,
+                    "config_hash": ev.review.config_hash}
+            if have != {k: want[k] for k in have}:
+                self.log(pid, "review_invalidated", f"{tid} attempt {n}: persisted review binding {have} no longer "
+                         f"matches (commit {head[:10]}, reviewer {reviewer}, current config); reviewing again")
+                self.store.save_review_checkpoint(pid, tid, n, None)
+                resume_phase = AttemptPhase.VALIDATED
         if resume_phase in (None, AttemptPhase.STARTED, AttemptPhase.WORKED, AttemptPhase.IMPLEMENTED,
                             AttemptPhase.VALIDATED):
             self._check_pause(pid)
@@ -723,6 +733,7 @@ class Orchestrator:
         if not self.executor.strong_isolation:
             self._gate(pid).require("unsafe_host_validation", f"{pid}/host",
                                     "run submission code on the Windows host WITHOUT isolation")
+            self.executor.authorized = True  # only after the approval gate
             self.log(pid, "unsafe_backend", "validation runs on the host without isolation (trusted workloads only)")
         else:
             probe = await self.executor.probe()
@@ -794,9 +805,10 @@ class Orchestrator:
             return None
         last_error = ""
         prompt = review_prompt(spec, implementer, ev.diff[:60_000], ev.validation)
-        binding = {"task": spec.id, "attempt": n, "reviewed_sha": validated_head, "reviewer": reviewer,
-                   "config_hash": self._review_config_hash(reviewer, prompt)}
-        for try_no in (1, 2):
+        binding = self._review_binding(spec, n, implementer, reviewer, ev, validated_head)
+        cp0 = self.store.review_checkpoint(pid, spec.id, n)
+        first_try = int(cp0.get("try", 1)) if cp0 and cp0.get("binding") == binding else 1
+        for try_no in range(first_try, 3):  # resume at the persisted try (a finished try 2 is never re-run)
             res = None
             cp = self.store.review_checkpoint(pid, spec.id, n)
             if cp is not None:
@@ -870,6 +882,12 @@ class Orchestrator:
         return ReviewReport(approved=False, valid=False, summary=f"review could not be completed: {last_error}",
                             issues=[ReviewIssue(severity="high", file="", description="independent review could not be "
                                                 "completed", suggestion="re-run the review with an available worker")])
+
+    def _review_binding(self, spec: TaskSpec, n: int, implementer: str, reviewer: str | None, ev: TaskEvidence,
+                        head: str | None) -> dict:
+        prompt = review_prompt(spec, implementer, ev.diff[:60_000], ev.validation)
+        return {"task": spec.id, "attempt": n, "reviewed_sha": head, "reviewer": reviewer,
+                "config_hash": self._review_config_hash(reviewer, prompt)}
 
     def _review_config_hash(self, reviewer: str, prompt: str) -> str:
         w = self.workers.get(reviewer)

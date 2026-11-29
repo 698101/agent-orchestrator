@@ -173,7 +173,7 @@ class AnthropicSupervisor(Supervisor):
         }
         if self.cfg.use_refusal_fallbacks:
             req["betas"] = [FALLBACK_BETA]
-            req["fallbacks"] = "default"
+            req["fallbacks"] = [{"model": m} for m in self.cfg.fallback_models]  # explicit, bounded chain
         return req
 
     async def _call(self, op: str, payload: dict, out_model: type[M], context: BaseModel) -> M:

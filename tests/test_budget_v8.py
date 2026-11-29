@@ -67,8 +67,9 @@ def test_max_cost_bounds_actual_cost_including_cache_and_fallbacks(tmp_path, sce
     led = store.ledger_rows("p1")[0]
     assert r["status"] == "settled" and led["cost_usd"] <= r["reserved_usd"]
     req = t.requests[0]
-    with_fb = bm.max_cost("claude-fable-5-2", req)
-    no_fb = bm.max_cost("claude-fable-5-2", {k: v for k, v in req.items() if k != "fallbacks"})
+    assert "fallbacks" not in req  # off by default
+    with_fb = bm.max_cost("claude-fable-5-2", {**req, "fallbacks": [{"model": "claude-fable-5-2"}]})
+    no_fb = bm.max_cost("claude-fable-5-2", req)
     assert with_fb.usd > 1.9 * no_fb.usd  # a worst-case fallback run is reserved too
     p = bm.price("claude-fable-5-2")
     floor = (len(str(req)) / 4) * p.input / 1e6 + req["max_tokens"] * p.output / 1e6
@@ -149,7 +150,7 @@ def test_keyboard_interrupt_and_cancellation_after_dispatch_are_uncertain(tmp_pa
 
 def test_retry_after_uncertain_request_requires_a_new_reservation(tmp_path, scenario):
     one = BudgetManager(BudgetConfig(), StateStore(tmp_path / "probe.db"), None).max_cost(
-        "claude-fable-5-2", {"max_tokens": 16000, "messages": [], "fallbacks": "default", "pad": "x" * 20000})
+        "claude-fable-5-2", {"max_tokens": 16000, "messages": [], "pad": "x" * 20000})
     sup, t, store, bm = adapter(tmp_path, scenario, "timeout", max_usd=one.usd * 1.5, suspend_fraction=1.0)
     with pytest.raises(SupervisorUnavailable):
         run(sup.plan("obj", CTX))
@@ -264,13 +265,15 @@ def test_uncertain_spend_exhausts_budget_and_suspends_project(repo, cfg, scenari
     pid = o.store.create_project("x")
     # simulate a $25 budget already mostly consumed by an uncertain (possibly billed) request
     cfg.budget.max_usd = 25.0
+    cfg.budget.max_supervisor_calls = 10_000  # this test exercises the dollar limit, not call or token limits
+    cfg.budget.max_tokens = 10**9
     bm = BudgetManager(cfg.budget, o.store, pid)
     big = bm.max_cost("claude-fable-5-2", {"max_tokens": 16000, "messages": [], "pad": "x" * 400_000})
     rid = bm.reserve(big)
     bm.mark_dispatched(rid)
     bm.mark_uncertain(rid, "timeout")
-    filler = bm.max_cost("claude-fable-5-2", {"max_tokens": 16000, "messages": []})
-    while bm.committed_usd() + filler.usd * 2 < 25.0 * 0.95:
+    filler = bm.max_cost("claude-fable-5-2", {"max_tokens": 100, "messages": []})  # ~$0.04 steps
+    while bm.committed_usd() + filler.usd * 2 < 25.0 * 0.95:  # leaves < $0.08: no supervisor call fits
         r = bm.reserve(filler)
         bm.mark_dispatched(r)
         bm.mark_uncertain(r, "timeout")

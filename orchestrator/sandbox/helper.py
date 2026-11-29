@@ -82,34 +82,61 @@ def sh(*args: str, timeout: float = 30) -> subprocess.CompletedProcess:
     return subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
 
 
+class InspectionFailed(Exception):
+    """systemd could not be queried (e.g. user bus unreachable): emptiness is UNKNOWN, never assumed."""
+
+
+def unit_state(unit: str) -> dict:
+    """LoadState / ActiveState / ControlGroup of a unit. Raises InspectionFailed unless systemd answered."""
+    r = sh("systemctl", "--user", "show", "-p", "LoadState", "-p", "ActiveState", "-p", "ControlGroup", unit)
+    if r.returncode != 0:
+        raise InspectionFailed(f"systemctl show {unit} failed (rc={r.returncode}): {r.stderr.strip()[:200]}")
+    st = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    if "LoadState" not in st or "ActiveState" not in st:
+        raise InspectionFailed(f"systemctl show {unit}: unexpected output {r.stdout[:200]!r}")
+    return st
+
+
 def unit_cgroup(unit: str) -> Path | None:
-    cg = sh("systemctl", "--user", "show", "-p", "ControlGroup", "--value", unit).stdout.strip()
+    cg = unit_state(unit).get("ControlGroup", "")
     return Path("/sys/fs/cgroup" + cg) if cg else None
 
 
 def unit_procs(unit: str) -> list[int]:
-    cg = unit_cgroup(unit)
-    if cg is None or not (cg / "cgroup.procs").exists():
+    """Processes in the unit's cgroup. [] ONLY when that is verified: the unit is authoritatively not found, or
+    it is inactive/failed and its cgroup is gone, or its cgroup.procs was read and is empty. Anything else
+    (systemd unreachable, unreadable cgroup) raises InspectionFailed."""
+    st = unit_state(unit)
+    if st["LoadState"] == "not-found":
         return []
+    cg = st.get("ControlGroup", "")
+    procs = Path("/sys/fs/cgroup" + cg) / "cgroup.procs" if cg else None
+    if procs is None or not procs.exists():
+        if st["ActiveState"] in ("inactive", "failed"):
+            return []
+        raise InspectionFailed(f"{unit} is {st['ActiveState']} but its cgroup cannot be found")
     try:
-        return [int(x) for x in (cg / "cgroup.procs").read_text().split()]
-    except OSError:
-        return []
+        return [int(x) for x in procs.read_text().split()]
+    except (OSError, ValueError) as exc:
+        raise InspectionFailed(f"cannot read {procs}: {exc}") from None
 
 
 def kill_unit(unit: str, wait_s: float = 10.0) -> bool:
-    """SIGKILL everything in the unit's cgroup and verify it is empty. True only when verified."""
-    sh("systemctl", "--user", "kill", "--signal=KILL", unit)
-    deadline = time.monotonic() + wait_s
-    while time.monotonic() < deadline:
-        if not unit_procs(unit):
-            break
+    """SIGKILL everything in the unit's cgroup. True ONLY when emptiness was positively verified; an
+    inspection failure is reported as False (the caller keeps its recovery record and blocks)."""
+    try:
         sh("systemctl", "--user", "kill", "--signal=KILL", unit)
-        time.sleep(0.1)
-    empty = not unit_procs(unit)
-    sh("systemctl", "--user", "stop", unit)
-    sh("systemctl", "--user", "reset-failed", unit)
-    return empty
+        deadline = time.monotonic() + wait_s
+        while unit_procs(unit):
+            if time.monotonic() > deadline:
+                return False
+            sh("systemctl", "--user", "kill", "--signal=KILL", unit)
+            time.sleep(0.1)
+        sh("systemctl", "--user", "stop", unit)
+        sh("systemctl", "--user", "reset-failed", unit)
+        return not unit_procs(unit)
+    except InspectionFailed:
+        return False
 
 
 def safe_extract(tar_path: str, dest: Path) -> None:
@@ -298,7 +325,10 @@ def op_gc(req: dict) -> None:
     if RUNS.exists():
         for d in RUNS.iterdir():
             unit = f"orch-sbx-{d.name}.scope"
-            active = sh("systemctl", "--user", "is-active", unit).stdout.strip() in ("active", "activating")
+            try:
+                active = unit_state(unit)["ActiveState"] not in ("inactive", "failed")
+            except InspectionFailed:
+                active = True  # unknown -> never delete
             if active or time.time() - d.stat().st_mtime < min_age:
                 kept.append(d.name)
                 continue
@@ -338,6 +368,12 @@ def op_probe(req: dict) -> None:
     info["systemd_run"] = shutil.which("systemd-run")
     info["python"] = sys.version.split()[0]
     info["user_manager"] = sh("systemctl", "--user", "is-system-running").stdout.strip()
+    try:
+        unit_state("default.target")
+        info["user_bus"] = True
+    except InspectionFailed as exc:
+        info["user_bus"] = False
+        info["error"] = str(exc)
     um = Path(f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service")
     try:
         info["delegated_controllers"] = (um / "cgroup.controllers").read_text().split()
@@ -348,17 +384,20 @@ def op_probe(req: dict) -> None:
     p = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", f"--slice={SLICE}", f"--unit={unit}",
                           "-p", "MemoryMax=64M", "-p", "TasksMax=7", "--", "sleep", "5"])
     time.sleep(0.5)
-    cg = unit_cgroup(unit)
     try:
+        cg = unit_cgroup(unit)
         info["scope_memory_max"] = (cg / "memory.max").read_text().strip() if cg else None
         info["scope_pids_max"] = (cg / "pids.max").read_text().strip() if cg else None
-    except OSError:
+    except (OSError, InspectionFailed):
         info["scope_memory_max"] = info["scope_pids_max"] = None
     kill_unit(unit)
-    p.wait(timeout=10)
+    try:
+        p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
     info["limits_enforceable"] = info["scope_memory_max"] == str(64 * 1024 * 1024) and info["scope_pids_max"] == "7"
     info["toolchains"] = sorted(p.name for p in TOOLCHAINS.iterdir()) if TOOLCHAINS.exists() else []
-    info["ok"] = bool(info["bwrap"] and info["systemd_run"] and info["limits_enforceable"])
+    info["ok"] = bool(info["bwrap"] and info["systemd_run"] and info["limits_enforceable"] and info["user_bus"])
     emit(info)
 
 

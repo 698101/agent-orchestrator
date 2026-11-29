@@ -307,6 +307,11 @@ async def run_process(
     if os.name != "nt":  # pragma: no cover
         kwargs["start_new_session"] = True
     job = _new_job()
+    if os.name == "nt" and job is None and require_containment:
+        # Refuse BEFORE launching: an unsuspended, uncontained child could spawn escapees before any check.
+        if scope_eid:
+            registry.remove(scope_eid)
+        raise WorkerUnavailable("could not create a kill-on-close job object; refusing to launch (fail closed)")
     suspended = os.name == "nt" and job is not None
     if suspended:
         kwargs["creationflags"] = 0x00000004  # CREATE_SUSPENDED

@@ -80,7 +80,10 @@ def fs_isolation_argv(home: str, rw: list[str], ro: list[str]) -> list[str]:
     but nothing else of the user's machine. Read-only view of the Linux system; hidden: every Windows drive
     (/mnt), the Linux home directory, /run (D-Bus, systemd and WSL-interop sockets), /tmp. Only the explicitly
     listed paths are bound back in. The network namespace is shared (the worker must reach its API)."""
-    a = ["bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+    # --unshare-pid (+ a fresh /proc): the worker can neither see nor signal any process outside its own tree
+    # (other workers, sandbox helpers, the user's processes). --unshare-ipc: no SysV/POSIX IPC with outsiders.
+    a = ["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev",
+         "--proc", "/proc",
          "--tmpfs", "/mnt", "--tmpfs", "/run", "--tmpfs", "/tmp", "--tmpfs", home]
     # DNS: in WSL /etc/resolv.conf -> /mnt/wsl/resolv.conf (bound back read-only; skipped if absent)
     a += ["--ro-bind-try", "/mnt/wsl/resolv.conf", "/mnt/wsl/resolv.conf"]

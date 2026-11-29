@@ -81,7 +81,8 @@ def test_adapter_request_shape_and_caching(tmp_path, scenario):
     assert req["model"] == "claude-fable-5-2"
     assert req["system"][-1]["cache_control"] == {"type": "ephemeral"}
     assert req["output_config"]["effort"] == "high" and req["output_config"]["format"]["type"] == "json_schema"
-    assert req["fallbacks"] == "default" and req["betas"] == ["server-side-fallback-2026-07-01"]
+    # final audit (M4): refusal fallbacks are OFF by default (an extra billed run must be explicitly bounded)
+    assert "fallbacks" not in req and "betas" not in req
     assert "thinking" not in req and "temperature" not in req
     # hidden acceptance tests must never be sent to the supervisor model in evidence
     assert "test_known_drawdown" not in req["messages"][0]["content"]

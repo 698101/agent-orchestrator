@@ -67,11 +67,16 @@ class BudgetManager:
 
     # ------------------------------------------------------------- pricing
 
+    def worst_price(self) -> ModelPrice:
+        """Componentwise maximum over every configured model (each rate independently at its worst)."""
+        ps = list(self.cfg.prices.values())
+        return ModelPrice(input=max(p.input for p in ps), output=max(p.output for p in ps),
+                          cache_write=max(p.cache_write for p in ps), cache_read=max(p.cache_read for p in ps))
+
     def price(self, model: str) -> ModelPrice:
         if model in self.cfg.prices:
             return self.cfg.prices[model]
-        # Unknown model: assume the most expensive configured price (fail safe).
-        return max(self.cfg.prices.values(), key=lambda p: p.output)
+        return self.worst_price()  # unknown model: every rate at its configured worst (fail safe)
 
     def cost(self, model: str, usage: TokenUsage) -> float:
         p = self.price(model)
@@ -100,13 +105,24 @@ class BudgetManager:
         body = json.dumps(request, ensure_ascii=False, sort_keys=True).encode("utf-8")
         in_tok = len(body) + 4096
         out_tok = int(request.get("max_tokens") or self.cfg.expected_output_tokens)
-        p = self.price(model)
-        one = (in_tok * max(p.input, p.cache_write) + out_tok * p.output) / 1_000_000
-        if fallback_runs is None:
-            fallback_runs = 1 if request.get("fallbacks") else 0
-        worst = max(self.cfg.prices.values(), key=lambda q: q.output)
-        extra = fallback_runs * (in_tok * max(worst.input, worst.cache_write) + out_tok * worst.output) / 1_000_000
-        return CostEstimate(model, in_tok * (1 + fallback_runs), 0, out_tok * (1 + fallback_runs), one + extra)
+        def run_cost(pr: ModelPrice) -> float:
+            return (in_tok * max(pr.input, pr.cache_write, pr.cache_read) + out_tok * pr.output) / 1_000_000
+
+        one = run_cost(self.price(model))
+        fb = request.get("fallbacks")
+        if fb is None or fb == []:
+            fb_models: list[str] = []
+        elif isinstance(fb, list):
+            fb_models = [str(x.get("model")) if isinstance(x, dict) else "?" for x in fb]
+        else:
+            # open-ended routing (e.g. "default"): the chain is not bounded by us -> refuse to price it
+            raise BudgetExceeded(f"unbounded fallback routing {fb!r} cannot be reserved; list fallback models explicitly")
+        if fallback_runs is not None:
+            fb_models = (fb_models + ["?"] * fallback_runs)[:fallback_runs]
+        # each fallback may be billed in full, at its own rates (unknown models: componentwise worst)
+        extra = sum(run_cost(self.price(m)) for m in fb_models)
+        runs = 1 + len(fb_models)
+        return CostEstimate(model, in_tok * runs, 0, out_tok * runs, one + extra)
 
     # ------------------------------------------------------------- durable reservations (V8)
 

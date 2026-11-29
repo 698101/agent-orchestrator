@@ -1,0 +1,72 @@
+{
+  "commit": "0da7bf3",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "Not release-ready: confirmed integrity and recovery defects remain. No repository files were modified or paid API calls made; final git status was clean. Full integration tests could not run: this environment lacks Pydantic and pytest, and cannot contact the systemd user manager. Reproductions used the actual stdlib helper/harness, extracted functions, and in-memory SQLite; Windows-specific conclusions are from code inspection.\n\nS1 \u2014 Partially resolved. Engine validation explicitly uses WslSandboxExecutor; helper.bwrap_argv isolates submission execution, and Claude's default worker_test.main refuses a non-sandbox backend. The engine gates explicitly selected host validation and rejects its evidence as untrusted. However, Validator.__init__ still silently selects HostExecutor when no executor is supplied, without an approval gate.\n\nS2 \u2014 Partially resolved. Separate submission and harness sandboxes prevent the previous in-process verdict forgery; broker filtering and the plain-data wire codec do not execute submission-supplied objects. However, the harness marks asynchronous tests passed without running their bodies. Malformed nested JSON can also escape broker error handling and crash orchestration.\n\nS3 \u2014 Partially resolved. Cgroup scopes and validation PID namespaces address setsid descendants during normal operation. Cleanup verification fails open when systemctl cannot inspect the scope. Windows creation is suspended only when job creation succeeds; its failure path starts an unsuspended child before rejecting containment.\n\nS4 \u2014 Partially resolved. The global registry, owner creation timestamps, registry lock, and entry-point reaping address the original state-directory and resume-only problems. Nevertheless, the helper's false cleanup success propagates through wsl_registry_kill and causes ProcessRegistry.reap to delete records without verifying termination.\n\nS5 \u2014 Partially resolved. Review result and usage checkpoint atomically before post-checks, with task/attempt/commit/reviewer/config bindings. Recovery mishandles a checkpoint for review try 2, and an already-REVIEWED attempt checks only the commit before reusing its review, ignoring a changed configuration binding.\n\nS6 \u2014 Partially resolved. Worker/test stdout and stderr now have bounded streaming buffers, termination thresholds, bounded logs, and bounded Codex message reads. The surrounding pipeline still captures worker-controlled Git diffs without a bound.\n\nV8 \u2014 Partially resolved. The normal supervisor path reserves atomically, commits dispatched before send, retains possibly billed failures, disables SDK retries, and settles reservation plus ledger atomically. An in-memory probe confirmed rejection of an overlapping reservation, refusal to release a dispatched reservation, and rejection of double settlement. Recovery and reconciliation preserve uncertain charges under their intended usage. BEGIN IMMEDIATE serializes admissions within the same project/database; budgets are not account-wide across projects or databases. The maximum-price selection is incorrect for supported price tables whose input/cache and output rates rank differently. The fixed assumption of one server-side fallback is also not a verified provider billing contract. Defaults are offline, but explicitly enabling live transport with an API key and SDK can make paid requests through the reservation path.\n\nCodex exposure controls \u2014 Partially resolved. WSL invocation disables the configured connectors/features and masks /mnt, /run, /tmp and the configured home, then restores the worktree, exchange directory, Git metadata, installation and Codex home. Read-only Linux system files, writable Codex credentials/history, and network access remain exposed as documented limitations. Those documented limitations are not reported as new vulnerabilities. The outer namespace also permits signals to outside same-user processes, which was reproduced. Native Codex invocation omits the feature-disable flags entirely. No live Codex connector test was run.\n\nRoutine local decisions still pass through deterministic acceptance invariants and attempt limits; no separate budget bypass was found in that path.",
+  "issues": [
+    {
+      "severity": "high",
+      "file": "orchestrator/sandbox/helper.py",
+      "description": "unit_cgroup, unit_procs and kill_unit confuse inspection failure with verified emptiness. Reproduction: piping {\"op\":\"kill\",\"units\":[\"orch-sbx-auditnonexistent.scope\"]} into python3 -I orchestrator/sandbox/helper.py returned ok=true and killed=true, while systemctl reported it could not connect to the user bus. unit_cgroup ignores the command's return code, and unit_procs returns [] for missing paths or read errors. Consequently, after an orchestrator/helper crash, an unavailable user bus can make wsl_registry_kill report successful cleanup of a still-running scope; ProcessRegistry.reap then deletes its recovery record and permits replacement work.",
+      "suggestion": "Represent verified absence, verified emptiness and inspection failure separately. Require successful inspection or an authoritative unit-not-found result; otherwise retain records and block recovery."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/sandbox/harness.py",
+      "description": "_run_one calls fn(**kwargs) and immediately returns passed, ignoring coroutine and generator results. Reproduced through the actual harness main with an in-memory test_hidden.py containing 'async def test_must_fail():\\n    assert False\\n': it exited successfully and emitted outcome=passed, with only a never-awaited warning. validation.expected_hidden_tests explicitly includes AsyncFunctionDef, so verify_hidden can accept this verdict as trusted although no assertion executed. Generator test bodies likewise returned passed without execution.",
+      "suggestion": "Reject unsupported coroutine/generator tests as failures, or execute them with explicit supported semantics and time limits. Never classify an unexecuted test body as passed."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/workers/wsl.py",
+      "description": "fs_isolation_argv creates a mount boundary but no PID namespace. Using the exact function-generated wrapper, an inner Python process successfully executed os.kill(outer_parent_pid, 0); the outside process's /proc entry was also visible. Signal 0 verifies the permission required to send terminating signals. Thus the outer Codex boundary permits its process to stop or kill unrelated same-user WSL processes, including other workers and trusted sandbox helpers. Cgroup membership controls cleanup of descendants but does not prevent outbound signals. This probe tested the outer boundary, not a live Codex command sandbox.",
+      "suggestion": "Give the outer worker a private PID namespace and corresponding proc mount, and test that it cannot signal a deliberately created outside sentinel process."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/validation.py",
+      "description": "Validator.__init__ silently substitutes HostExecutor when executor is omitted. Calling Validator(SecurityConfig()).run_command(['{python}', '-m', 'pytest'], repo) therefore archives and executes submission code on the host without requesting unsafe_host_validation approval. The current engine's executable validation path supplies an executor correctly, but the public validator's default path bypasses the claimed gate; marking its resulting evidence untrusted does not undo host execution.",
+      "suggestion": "Require an explicit executor. Require an explicit authorized unsafe capability for HostExecutor execution, rather than placing its only approval check in the engine."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/base.py",
+      "description": "run_process sets CREATE_SUSPENDED only when _new_job returns a job. If job creation fails, it still launches the worker unsuspended and checks require_containment afterward. sandbox.backend.spawn_endpoint has the same ordering. On Windows, a rapidly spawning child can create descendants and exit before the subsequent taskkill, recreating the startup escape window precisely on the containment-failure path. This path was established from code; Windows execution was unavailable.",
+      "suggestion": "Refuse creation before launching any child when a required job cannot be created. Ensure assignment, registration and resume failures all terminate and retain appropriate recovery information."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "description": "Review recovery has two concrete gaps. In _review, let try 1 return invalid output, let try 2 finish and checkpoint, then crash during its post-checks. Resume restarts the loop at try 1; the matching-binding checkpoint with try=2 is not reused, so another review runs and overwrites it. Separately, _run_attempt resuming phase REVIEWED checks reviewed_sha but never compares config_hash or the complete binding. After an authorized configuration change/re-trust, it can accept the old review without reviewing under the changed configuration.",
+      "suggestion": "Resume from the persisted review try and preserve its completed result. Validate the complete review binding before reusing either a raw checkpoint or REVIEWED evidence."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/budget.py",
+      "description": "BudgetManager.price and max_cost select the supposedly most expensive model solely by output rate. Supported custom price tables can rank differently for input/cache charges. Reproduced with primary rates input=1, cache_write=1, output=40 and fallback rates input=100, cache_write=125, output=20: a request containing 100,000 content characters, max_tokens=1 and fallbacks='default' reserved $0.208488. A fallback using only 10,000 cache-write tokens and one output token costs $1.25002, despite staying below the estimator's 104,204 input-token allowance. settle only logs an overrun after dispatch. The default table happens to have aligned rankings; this is a supported-configuration defect.",
+      "suggestion": "Use componentwise maximum applicable rates or maximize the complete request cost over every permitted fallback model. Reject unknown pricing and disable fallbacks unless their run count and billing accounting have a verified bound."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/workers/codex.py",
+      "description": "CodexWorker.build_wsl_argv inserts _feature_args, but build_argv for the native runtime only calls codex_exec_args, which contains no --disable flags. Thus the default runtime='native' ignores disabled_features, including apps, plugins, hooks and browser/computer features. --ignore-user-config is present, but the separately introduced account-feature disable controls are absent. tests/test_codex_isolation.py checks only WSL invocation.",
+      "suggestion": "Apply the feature-disable arguments in the common invocation builder and test both native and WSL argv."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/sandbox/backend.py",
+      "description": "Endpoint.read_line calls json.loads without handling RecursionError, and broker does not catch that exception either. Reproduced with the actual read_line method and a 200,016-byte reply: '{\"id\":1,\"ok\":' + '['*100000 + '0' + ']'*100000 + '}\\n'. It is below the default 1,000,000-byte message limit but raises RecursionError. A submission can write this directly to its protocol descriptor, bypassing wire.encode. The exception escapes through verification and the engine instead of producing failing evidence; resuming repeats the same failing validation phase.",
+      "suggestion": "Enforce structural/depth limits on untrusted JSON and convert parser resource/depth failures into a bounded protocol failure and failed criterion."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/worktree.py",
+      "description": "git still uses subprocess.run(capture_output=True) without an output bound. WorktreeManager.diff returns the complete diff, and engine._run_attempt stores it in ev.diff before security scanning, checkpoint serialization or later compression. A worker-created large text file therefore produces an arbitrarily large host-side capture regardless of worker_stdout_bytes or sandbox output limits. This is a remaining memory-exhaustion path through submission artifacts rather than worker stdout.",
+      "suggestion": "Bound Git output and submission/diff sizes before materializing evidence. Reject oversized input explicitly so truncation cannot silently omit security-relevant changes."
+    }
+  ],
+  "valid": true,
+  "reviewed_sha": "",
+  "reviewer": "",
+  "config_hash": ""
+}

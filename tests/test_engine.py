@@ -293,13 +293,13 @@ def test_worker_usage_limit_pauses_project(repo, cfg, scenario):
 def test_simulated_fable_budget_suspension_and_resume(repo, cfg, scenario):
     cfg.supervisor.kind = "anthropic"
     cfg.supervisor.anthropic.transport = "simulated"
-    cfg.budget.max_usd = 1.60  # plan max ~$1.43 fits (95% rule); the larger assess_task maximum then suspends
+    cfg.budget.max_usd = 0.80  # plan max ~$0.71 fits (95% rule = $0.76); the larger assess_task max (~$0.82) suspends
     #                            (request bytes at cache-write price + full max_tokens + a worst-case fallback run)
     o = make(repo, cfg, scenario)
     pid = run(o.start("x"))
     assert status(o, pid) == "suspended_budget"
     spent = o.store.ledger_totals(pid, billable=True)["cost_usd"]
-    assert 0 < spent <= 1.60
+    assert 0 < spent <= 0.80
     cfg.budget.max_usd = 5.0  # human raises the limit
     o2 = make(repo, cfg, scenario, {"codex": o.workers["codex"], "claude": o.workers["claude"]})
     run(o2.resume(pid))

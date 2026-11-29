@@ -83,8 +83,8 @@ class CodexWorker(Worker):
 
     # kept for the native runtime (and its tests)
     def build_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None) -> list[str]:
-        return resolve_codex(self.cfg.executable) + codex_exec_args(
-            self._sandbox(req), req.workdir, last_msg, schema_path, self.cfg.model)
+        args = codex_exec_args(self._sandbox(req), req.workdir, last_msg, schema_path, self.cfg.model)
+        return resolve_codex(self.cfg.executable) + [args[0], *self._feature_args(), *args[1:]]
 
     def build_wsl_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None, pidfile: str | None,
                        scope_unit: str | None = None) -> list[str]:

@@ -40,6 +40,8 @@ the doctor reports a problem.
    effort = "high"
    max_tokens = 8000                # each call reserves its maximum cost up front: smaller = more calls fit
    request_timeout_s = 900
+   use_refusal_fallbacks = false    # default; if enabled, list models explicitly (fallback_models) -- each
+                                    # listed model's full run is reserved up front
 
    [budget]
    max_usd = 25.0                   # hard local limit (suspends at 95%: $23.75 committed)
@@ -63,14 +65,15 @@ the doctor reports a problem.
 - There are no automatic retries of possibly-billed requests.
 - **Reservation sizes** (measured, `max_tokens = 8000`, Fable 5.2 prices):
 
-  | Evidence size | Refusal fallbacks on | `use_refusal_fallbacks = false` |
+  | Evidence size | With one explicit fallback model | Default (no fallbacks) |
   |---|---|---|
   | 2 KB | $0.80 | $0.40 |
   | 20 KB | $1.16 | $0.58 |
   | 60 KB | $1.96 | $0.98 |
 
-  With fallbacks on, a worst-case second run on the most expensive model is also reserved, which is why those
-  figures are about double.
+  Fallbacks are off by default. If you enable them (`use_refusal_fallbacks = true` with an explicit
+  `fallback_models` list), each listed model's full run is reserved too, roughly doubling the reservation.
+  Open-ended `"default"` fallback routing is refused because its cost can't be bounded.
   Reservations are transient: each one is settled to the actual reported usage (typically a few cents) as soon as
   the response arrives. Only *uncertain* requests keep their full reservation until you reconcile them.
 

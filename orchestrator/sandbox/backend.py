@@ -72,6 +72,9 @@ class RunResult:
 # ---------------------------------------------------------------- bundles
 
 
+BUNDLE_LIMIT = 200_000_000  # bytes; larger submissions are rejected, not truncated
+
+
 def tar_from_git(checkout: Path, dest: Path, ref: str = "HEAD") -> Path:
     """Exact committed tree (no .git, no untracked files)."""
     with open(dest, "wb") as fh:
@@ -79,6 +82,9 @@ def tar_from_git(checkout: Path, dest: Path, ref: str = "HEAD") -> Path:
                            stderr=subprocess.PIPE)
     if r.returncode != 0:
         raise RuntimeError(f"git archive failed: {r.stderr.decode(errors='replace')[:300]}")
+    if dest.stat().st_size > BUNDLE_LIMIT:
+        dest.unlink(missing_ok=True)
+        raise SandboxUnavailable(f"submission bundle exceeds {BUNDLE_LIMIT} bytes; rejected")
     return dest
 
 
@@ -127,6 +133,28 @@ def top_level_packages(checkout: Path) -> list[str]:
 # ---------------------------------------------------------------- interactive endpoints
 
 
+def _nesting_depth(data: bytes) -> int:
+    """Maximum bracket nesting outside JSON strings (linear scan, no recursion)."""
+    depth = best = 0
+    in_str = esc = False
+    for b in data:
+        if in_str:
+            if esc:
+                esc = False
+            elif b == 0x5C:  # backslash
+                esc = True
+            elif b == 0x22:
+                in_str = False
+        elif b == 0x22:
+            in_str = True
+        elif b in (0x5B, 0x7B):
+            depth += 1
+            best = max(best, depth)
+        elif b in (0x5D, 0x7D):
+            depth -= 1
+    return best
+
+
 class Endpoint:
     """A running process with a line-based protocol on stdin/stdout (used by the broker)."""
 
@@ -158,7 +186,12 @@ class Endpoint:
             raise ValueError(f"{self.label}: message exceeds size limit ({exc})") from None
         if not line:
             raise EOFError(f"{self.label} closed its channel")
-        obj = json.loads(line)
+        if _nesting_depth(line) > 200:
+            raise ValueError(f"{self.label}: message nested too deeply")
+        try:
+            obj = json.loads(line)
+        except (RecursionError, MemoryError, UnicodeDecodeError) as exc:
+            raise ValueError(f"{self.label}: unparseable message ({type(exc).__name__})") from None
         if not isinstance(obj, dict):
             raise ValueError(f"{self.label}: non-object message")
         return obj
@@ -193,6 +226,10 @@ async def spawn_endpoint(argv: list[str], *, cwd: str, env: dict[str, str], labe
     if registry is not None and wsl_scope:
         eids.append(registry.register("wsl-scope", label=label, **wsl_scope))
     job = wb._new_job()
+    if os.name == "nt" and job is None:
+        for eid in eids:
+            registry.remove(eid)
+        raise SandboxUnavailable(f"{label}: could not create a kill-on-close job object; refusing to launch")
     kwargs = {"creationflags": 0x4} if (os.name == "nt" and job is not None) else {}
     if os.name != "nt":  # pragma: no cover
         kwargs["start_new_session"] = True
@@ -401,9 +438,17 @@ class HostExecutor(Executor):
     name = "host"
     strong_isolation = False
 
-    def __init__(self, sec: SecurityConfig, scratch: Path):
+    def __init__(self, sec: SecurityConfig, scratch: Path, *, authorized: bool = False):
         self.sec = sec
         self.scratch = Path(scratch)
+        # Running submission code on the host is refused unless explicitly authorised (the engine sets this only
+        # after the `unsafe_host_validation` approval; tests of orchestration logic pass authorized=True).
+        self.authorized = authorized
+
+    def _require_authorized(self) -> None:
+        if not self.authorized:
+            raise SandboxUnavailable("host execution of submission code is not authorised "
+                                     "(approval `unsafe_host_validation` required)")
 
     def python(self) -> str:
         return sys.executable
@@ -421,6 +466,7 @@ class HostExecutor(Executor):
         return [sys.executable if a == "python3" else a for a in argv]
 
     async def run(self, bundles, argv, limits, *, toolchain=True, label="host") -> RunResult:
+        self._require_authorized()
         d = self._unpack(bundles)
         try:
             res = await run_process(self._argv(argv), cwd=str(d), env=build_worker_env(self.sec),
@@ -434,6 +480,7 @@ class HostExecutor(Executor):
             shutil.rmtree(d, ignore_errors=True)
 
     async def spawn(self, bundles, argv, limits, *, label, max_line):
+        self._require_authorized()
         d = self._unpack(bundles)
         argv = [a if not a.startswith("/work/") else str(d / a[len("/work/"):]) for a in self._argv(argv)]
         ep = await spawn_endpoint(argv, cwd=str(d), env=build_worker_env(self.sec), label=label, first_line=None,
