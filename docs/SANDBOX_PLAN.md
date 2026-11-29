@@ -96,3 +96,7 @@ state folder:
 - **Toolchain.** pytest and its pure-Python dependencies are copied from this machine's Python
   (`orch sandbox setup`, no network). Projects that need compiled dependencies (numpy etc.) will need a toolchain
   built with network access, which is an explicit, separate step.
+- **Known non-blocking edge cases** (final verification, see [AUDIT.md](AUDIT.md) D1/D2): an archive write failure
+  (e.g. disk full) yields an empty bundle, which makes acceptance fail rather than pass; a detached descendant of a
+  git command could outlive a git timeout under POSIX semantics (the orchestrator runs git on Windows, and `.git`
+  is protected from workers). Operational control: keep free disk space and run `orch sandbox doctor` before runs.

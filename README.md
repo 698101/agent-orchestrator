@@ -24,7 +24,7 @@ CLIs on your existing subscriptions.
 
 ```powershell
 cd agent-orchestrator
-py -m pytest -q                       # 181 tests: orchestration logic + adversarial tests on the real sandbox
+py -m pytest -q                       # 184 tests: orchestration logic + adversarial tests on the real sandbox
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
 py -m orchestrator sandbox setup      # one-time: install the offline pytest toolchain into the WSL sandbox
 py -m orchestrator sandbox doctor     # verifies isolation limits are ACTUALLY enforced (fails closed if not)
@@ -239,7 +239,7 @@ Codex audits the orchestrator read-only (`py examples/independent_audit.py codex
 
 ## Tests
 
-`py -m pytest -q` runs 181 tests (1 skipped on Windows without symlink permission; junctions are tested instead). Orchestration-logic tests use fake workers on the gated host backend; the security suites (`test_sandbox_security`, `test_acceptance_integrity`, `test_global_registry`, `test_release_e2e`) run hostile code in the REAL WSL sandbox and check its effects from outside. There is no network and no paid API; the CLIs. They cover:
+`py -m pytest -q` runs 184 tests (1 skipped on Windows without symlink permission; junctions are tested instead). Orchestration-logic tests use fake workers on the gated host backend; the security suites (`test_sandbox_security`, `test_acceptance_integrity`, `test_global_registry`, `test_release_e2e`) run hostile code in the REAL WSL sandbox and check its effects from outside. There is no network and no paid API; the CLIs. They cover:
 
 - the full correction loop
 - real concurrency

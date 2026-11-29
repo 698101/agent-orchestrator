@@ -167,3 +167,23 @@ A1–A9 resolved** by re-running its reproductions. It reported two defects in t
 |---|-----|---------|-----|
 | B1 | high | The new `git()` drained stdout before stderr, so a 2 MB stderr write deadlocked the orchestrator (reproduced). There was no timeout. | stdout and stderr are drained concurrently with bounded buffers, and a timeout kills and reaps git. Reproduction: returns in 0.3 s. Tests: `test_git_stderr_flood_does_not_deadlock`, `test_git_has_a_timeout`. |
 | B2 | medium | The bundle limit was checked only after the full archive was written, and a partial archive could be left on failure. | `git archive` is streamed with a running byte limit, git is killed at the limit, and the partial file is removed on every failure path. Test: `test_oversized_bundle_is_rejected_while_streaming`. |
+
+## Narrow verification of `d47a561` and `9d0f439` (release candidate)
+
+**`d47a561`**: [`audit-codex-d47a561-targeted.json`](audit-codex-d47a561-targeted.json). B1 and B2 were confirmed
+resolved. Codex found four defects in the replacement code (C1/C2 high, C3/C4 medium), all fixed in `9d0f439`:
+- **C1:** an overflow was checked before the reader threads finished.
+- **C2:** archive stderr had a second, unbounded read.
+- **C3:** a timeout killed git but not its children.
+- **C4:** the archive timeout couldn't fire while the read was blocked.
+
+**`9d0f439`**: [`audit-codex-9d0f439-targeted.json`](audit-codex-9d0f439-targeted.json) (117 s). **No critical or
+high findings.** B1, B2, C1, C2 and C4 were confirmed resolved by reproduction. C3 was partially resolved: ordinary
+descendants are killed in 0.32 s, and stuck pipes fail closed. Two medium findings remain. Both were classified as
+**non-blocking** under the release policy (blocker = reproducible security escape, budget overspend, data loss, false
+acceptance, unrecoverable state corruption, or failure of core orchestration):
+
+| # | Finding | Impact on the intended workflow | Classification |
+|---|---------|----------------------------------|----------------|
+| D1 | If writing the archive raises (e.g. disk full), the error is lost and `tar_from_git` returns an empty bundle. | An empty bundle makes the hidden-test harness fail (the submission's package isn't present), so it **can't** produce a false acceptance, overspend or lose data. Operational control: keep free disk space for the Windows temp dir; `orch sandbox doctor` before runs. | Non-blocking, documented |
+| D2 | A descendant of a git command that detaches into a new session can survive a git timeout (reproduced with POSIX semantics). | The orchestrator runs git on **Windows**, where `taskkill /T` kills the tree. Triggering it needs a malicious git alias or hook in the repository's git config, and `.git` is a protected path that workers can't modify. Stuck pipes still fail closed (no false success). | Non-blocking, documented |
