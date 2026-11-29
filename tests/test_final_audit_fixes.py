@@ -337,3 +337,37 @@ def test_oversized_diff_is_rejected_not_truncated(repo, cfg, scenario, monkeypat
     assert any(f["kind"] == "submission_too_large" for f in ev["security"])
     assert len(ev["diff"]) == 0
     assert o.store.task(pid, "t1-max-drawdown")["status"] == "blocked"
+
+
+# ------------------------------------------------ targeted re-verification of d2b9061: B1 / B2
+
+
+def test_git_stderr_flood_does_not_deadlock():
+    """B1 (Codex's reproduction): git writing 2 MB to stderr must not block the orchestrator."""
+    from orchestrator.worktree import git
+    t = time.monotonic()
+    git(".", "-c", "alias.audit=!py -c \"import os; os.write(2, b'x'*2000000)\"", "audit", check=False)
+    assert time.monotonic() - t < 30
+
+
+def test_git_has_a_timeout():
+    from orchestrator.worktree import GitError, git
+    t = time.monotonic()
+    with pytest.raises(GitError, match="timed out"):
+        git(".", "-c", "alias.hang=!py -c \"import time; time.sleep(60)\"", "hang", timeout=2)
+    assert time.monotonic() - t < 30
+
+
+def test_oversized_bundle_is_rejected_while_streaming(tmp_path):
+    """B2: the archive is cut off at the limit (not written in full first) and the partial file is removed."""
+    from orchestrator.sandbox.backend import tar_from_git
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(g + ["init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "big.bin").write_bytes(b"\0" * 5_000_000)
+    subprocess.run(g + ["add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(g + ["commit", "-qm", "i"], cwd=tmp_path, check=True)
+    dest = tmp_path.parent / f"{tmp_path.name}.tar"
+    with pytest.raises(SandboxUnavailable):
+        tar_from_git(tmp_path, dest, limit=1_000_000)
+    assert not dest.exists()
+    assert tar_from_git(tmp_path, dest).stat().st_size > 5_000_000

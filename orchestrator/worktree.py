@@ -9,6 +9,7 @@ import asyncio
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -32,23 +33,56 @@ class GitOutputTooLarge(GitError):
     """Git produced more output than the limit (e.g. a huge worker-created diff): rejected, never truncated."""
 
 
-def git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True, limit: int = GIT_OUTPUT_LIMIT) -> str:
-    """Run git with bounded output capture: reading stops and the process is killed past `limit` bytes."""
-    proc = subprocess.Popen(["git", *GIT_ID, *args], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    chunks, total = [], 0
+GIT_TIMEOUT_S = 600.0
+GIT_STDERR_LIMIT = 200_000
+
+
+def _drain(stream, limit: int, keep: list, over) -> None:
+    """Read a pipe to EOF, keeping at most `limit` bytes; set `over` once the limit is crossed."""
+    total = 0
     while True:
-        chunk = proc.stdout.read(65536)
+        chunk = stream.read(65536)
         if not chunk:
-            break
+            return
         total += len(chunk)
-        if total > limit:
-            proc.kill()
-            proc.communicate()
-            raise GitOutputTooLarge(f"git {' '.join(args)[:80]} output exceeds {limit} bytes in {cwd}")
-        chunks.append(chunk)
-    err = proc.stderr.read(200_000)
+        if total <= limit:
+            keep.append(chunk)
+        elif over is not None:
+            over.set()
+
+
+def git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True, limit: int = GIT_OUTPUT_LIMIT,
+        timeout: float | None = None) -> str:
+    """Run git with bounded capture. stdout and stderr are drained CONCURRENTLY (no pipe-backpressure deadlock),
+    stdout beyond `limit` bytes is a hard error, stderr is kept up to GIT_STDERR_LIMIT and otherwise discarded,
+    and the whole call is bounded by a timeout. Overflow or timeout kills and reaps git."""
+    import threading
+    proc = subprocess.Popen(["git", *GIT_ID, *args], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL)
+    out_chunks: list = []
+    err_chunks: list = []
+    over = threading.Event()
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, limit, out_chunks, over), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, GIT_STDERR_LIMIT, err_chunks, None), daemon=True)
+    t_out.start()
+    t_err.start()
+    deadline = time.monotonic() + (GIT_TIMEOUT_S if timeout is None else timeout)
+    while proc.poll() is None and not over.is_set() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    failure = None
+    if over.is_set():
+        failure = GitOutputTooLarge(f"git {' '.join(args)[:80]} output exceeds {limit} bytes in {cwd}")
+    elif proc.poll() is None:
+        failure = GitError(f"git {' '.join(args)[:80]} timed out in {cwd}")
+    if failure is not None:
+        proc.kill()
     proc.wait()
-    out = b"".join(chunks).decode("utf-8", errors="replace")
+    t_out.join(timeout=10)
+    t_err.join(timeout=10)
+    if failure is not None:
+        raise failure
+    err = b"".join(err_chunks)
+    out = b"".join(out_chunks).decode("utf-8", errors="replace")
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} failed in {cwd}: "
                        f"{err.decode('utf-8', 'replace').strip() or out.strip()[:2000]}")

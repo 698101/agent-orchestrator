@@ -75,17 +75,40 @@ class RunResult:
 BUNDLE_LIMIT = 200_000_000  # bytes; larger submissions are rejected, not truncated
 
 
-def tar_from_git(checkout: Path, dest: Path, ref: str = "HEAD") -> Path:
-    """Exact committed tree (no .git, no untracked files)."""
-    with open(dest, "wb") as fh:
-        r = subprocess.run(["git", "archive", "--format=tar", ref], cwd=str(checkout), stdout=fh,
-                           stderr=subprocess.PIPE)
-    if r.returncode != 0:
-        raise RuntimeError(f"git archive failed: {r.stderr.decode(errors='replace')[:300]}")
-    if dest.stat().st_size > BUNDLE_LIMIT:
+def tar_from_git(checkout: Path, dest: Path, ref: str = "HEAD", limit: int | None = None) -> Path:
+    """Exact committed tree (no .git, no untracked files), streamed with a running byte limit: git is killed the
+    moment the archive exceeds the limit, and a partial archive is removed on every failure path."""
+    import threading
+    limit = BUNDLE_LIMIT if limit is None else limit
+    proc = subprocess.Popen(["git", "archive", "--format=tar", ref], cwd=str(checkout), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    err: list = []
+    t_err = threading.Thread(target=lambda: err.append(proc.stderr.read(200_000)) or proc.stderr.read(), daemon=True)
+    t_err.start()
+    total = 0
+    try:
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = proc.stdout.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    proc.kill()
+                    raise SandboxUnavailable(f"submission bundle exceeds {limit} bytes; rejected")
+                fh.write(chunk)
+        proc.wait(timeout=600)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git archive failed: {b''.join(err).decode(errors='replace')[:300]}")
+        return dest
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
         dest.unlink(missing_ok=True)
-        raise SandboxUnavailable(f"submission bundle exceeds {BUNDLE_LIMIT} bytes; rejected")
-    return dest
+        raise
+    finally:
+        t_err.join(timeout=10)
 
 
 def tar_from_worktree(worktree: Path, dest: Path) -> Path:

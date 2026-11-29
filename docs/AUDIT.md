@@ -157,3 +157,13 @@ in `tests/test_final_audit_fixes.py` (16 tests), and each one reproduces the aud
 | A8 | medium | Native Codex runs didn't get the feature-disable flags. | The flags are applied in both builders and tested for native and WSL. |
 | A9 | medium | A 200 KB, 100,000-deep JSON reply raised `RecursionError` through the broker and crashed validation. | A linear nesting-depth check (limit 200) plus parser error trapping turn it into a protocol failure. On the real sandbox the hostile submission gets a failing, trusted verdict. |
 | A10 | medium | `git diff` of worker-created content was captured without a bound. | `git()` streams with an 8 MB cap and kills git beyond it (`GitOutputTooLarge`). The engine records a `submission_too_large` violation and escalates, never silently truncating. Submission bundles over 200 MB are rejected. |
+
+## Targeted verification of `d2b9061`
+
+Raw report: [`audit-codex-d2b9061-targeted.json`](audit-codex-d2b9061-targeted.json) (214 s). Codex **confirmed
+A1–A9 resolved** by re-running its reproductions. It reported two defects in the A10 fix itself:
+
+| # | Sev | Finding | Fix |
+|---|-----|---------|-----|
+| B1 | high | The new `git()` drained stdout before stderr, so a 2 MB stderr write deadlocked the orchestrator (reproduced). There was no timeout. | stdout and stderr are drained concurrently with bounded buffers, and a timeout kills and reaps git. Reproduction: returns in 0.3 s. Tests: `test_git_stderr_flood_does_not_deadlock`, `test_git_has_a_timeout`. |
+| B2 | medium | The bundle limit was checked only after the full archive was written, and a partial archive could be left on failure. | `git archive` is streamed with a running byte limit, git is killed at the limit, and the partial file is removed on every failure path. Test: `test_oversized_bundle_is_rejected_while_streaming`. |
