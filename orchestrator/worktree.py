@@ -6,6 +6,7 @@ The user's base branch is only touched by an explicit, approved `promote`.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import shutil
 import subprocess
@@ -38,7 +39,8 @@ GIT_STDERR_LIMIT = 200_000
 
 
 def _drain(stream, limit: int, keep: list, over) -> None:
-    """Read a pipe to EOF, keeping at most `limit` bytes; set `over` once the limit is crossed."""
+    """Read a pipe to EOF, keeping at most `limit` bytes (the rest is discarded, never buffered); set `over`
+    once the limit is crossed."""
     total = 0
     while True:
         chunk = stream.read(65536)
@@ -51,41 +53,84 @@ def _drain(stream, limit: int, keep: list, over) -> None:
             over.set()
 
 
-def git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True, limit: int = GIT_OUTPUT_LIMIT,
-        timeout: float | None = None) -> str:
-    """Run git with bounded capture. stdout and stderr are drained CONCURRENTLY (no pipe-backpressure deadlock),
-    stdout beyond `limit` bytes is a hard error, stderr is kept up to GIT_STDERR_LIMIT and otherwise discarded,
-    and the whole call is bounded by a timeout. Overflow or timeout kills and reaps git."""
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the process AND its descendants (a git alias / hook may spawn children that hold the pipes)."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+    else:  # pragma: no cover - posix: the child runs in its own session
+        try:
+            os.killpg(proc.pid, 9)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def run_bounded(argv: list[str], cwd: str | Path, *, out_limit: int, err_limit: int, timeout: float,
+                out_sink=None) -> tuple[int, bytes, bytes, bool]:
+    """Run a command with stdout/stderr drained CONCURRENTLY into bounded buffers (or `out_sink` for stdout),
+    a wall-clock timeout covering the whole call, and tree-kill on overflow or timeout.
+    Returns (returncode, stdout_kept, stderr_kept, stdout_overflowed). Raises GitError on timeout or if the
+    process tree cannot be reaped."""
     import threading
-    proc = subprocess.Popen(["git", *GIT_ID, *args], cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL)
-    out_chunks: list = []
-    err_chunks: list = []
+    kw = {"start_new_session": True} if os.name != "nt" else {}
+    proc = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, **kw)
+    out_keep: list = []
+    err_keep: list = []
     over = threading.Event()
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, limit, out_chunks, over), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, GIT_STDERR_LIMIT, err_chunks, None), daemon=True)
+    if out_sink is None:
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_limit, out_keep, over), daemon=True)
+    else:
+        t_out = threading.Thread(target=out_sink, args=(proc.stdout, over), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_limit, err_keep, None), daemon=True)
     t_out.start()
     t_err.start()
-    deadline = time.monotonic() + (GIT_TIMEOUT_S if timeout is None else timeout)
-    while proc.poll() is None and not over.is_set() and time.monotonic() < deadline:
+    deadline = time.monotonic() + timeout
+    timed_out = False
+    while True:
+        if over.is_set():
+            break
+        if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+            break
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
         time.sleep(0.01)
-    failure = None
-    if over.is_set():
-        failure = GitOutputTooLarge(f"git {' '.join(args)[:80]} output exceeds {limit} bytes in {cwd}")
-    elif proc.poll() is None:
-        failure = GitError(f"git {' '.join(args)[:80]} timed out in {cwd}")
-    if failure is not None:
-        proc.kill()
-    proc.wait()
-    t_out.join(timeout=10)
-    t_err.join(timeout=10)
-    if failure is not None:
-        raise failure
-    err = b"".join(err_chunks)
-    out = b"".join(out_chunks).decode("utf-8", errors="replace")
-    if check and proc.returncode != 0:
+    if over.is_set() or timed_out:
+        _kill_tree(proc)
+    # pipes held by surviving descendants must not hang us: bounded joins, then fail closed
+    for t in (t_out, t_err):
+        t.join(timeout=10)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        raise GitError(f"{argv[1] if len(argv) > 1 else argv[0]}: process could not be reaped")
+    if t_out.is_alive() or t_err.is_alive():
+        _kill_tree(proc)
+        raise GitError(f"{' '.join(argv[:3])}: output pipes still held after the process exited (descendants)")
+    if timed_out:
+        raise GitError(f"{' '.join(argv[:3])} timed out after {timeout:.0f}s in {cwd}")
+    # the overflow flag is checked AFTER the readers finished: a fast exit can never hide an overflow
+    return proc.returncode, b"".join(out_keep), b"".join(err_keep), over.is_set()
+
+
+def git(cwd: str | Path, *args: str, check: bool = True, strip: bool = True, limit: int = GIT_OUTPUT_LIMIT,
+        timeout: float | None = None) -> str:
+    """Run git with bounded capture (see run_bounded). stdout beyond `limit` bytes is a hard error
+    (GitOutputTooLarge), never a silently truncated result."""
+    rc, out_b, err_b, overflowed = run_bounded(["git", *GIT_ID, *args], cwd, out_limit=limit,
+                                               err_limit=GIT_STDERR_LIMIT,
+                                               timeout=GIT_TIMEOUT_S if timeout is None else timeout)
+    if overflowed:
+        raise GitOutputTooLarge(f"git {' '.join(args)[:80]} output exceeds {limit} bytes in {cwd}")
+    out = out_b.decode("utf-8", errors="replace")
+    if check and rc != 0:
         raise GitError(f"git {' '.join(args)} failed in {cwd}: "
-                       f"{err.decode('utf-8', 'replace').strip() or out.strip()[:2000]}")
+                       f"{err_b.decode('utf-8', 'replace').strip() or out.strip()[:2000]}")
     return out.strip() if strip else out
 
 

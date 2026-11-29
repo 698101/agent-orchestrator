@@ -1,0 +1,36 @@
+{
+  "commit": "d47a561",
+  "auditor": "codex",
+  "approved": false,
+  "summary": "B1: Original stderr-backpressure deadlock resolved: the exact 2 MB stderr reproduction completed in 0.80 seconds under an external 8-second timeout. Timeout cleanup and overflow detection still have defects below. B2: Original late-limit and partial-file cleanup defects resolved: real git archive with limit=100 was rejected before any destination write; an injected producer that wrote 1.5 MB and exited unsuccessfully triggered destination removal and was reaped. Destination writes/removal were intercepted in memory to avoid modifying files. New bounded-buffering and timeout defects remain. No files modified.",
+  "issues": [
+    {
+      "severity": "high",
+      "file": "orchestrator/worktree.py",
+      "description": "git() checks the overflow event before joining the drain threads and never checks it afterward. Delaying the stdout drainer by two seconds reproduced git('.', 'rev-parse', 'HEAD', limit=1) returning '' successfully despite oversized output. A fast child exit can therefore turn an oversized result into silently truncated success.",
+      "suggestion": "Require stdout draining to complete and recheck overflow before returning success; enforce the deadline throughout draining."
+    },
+    {
+      "severity": "high",
+      "file": "orchestrator/sandbox/backend.py",
+      "description": "tar_from_git() drains stderr with proc.stderr.read() after retaining the first 200,000 bytes. That second read buffers all remaining stderr in memory. Injecting a subprocess that emitted 30 MB on stderr produced approximately 61 MB peak traced memory, bypassing the intended bounded capture.",
+      "suggestion": "Discard excess stderr incrementally using fixed-size reads instead of an unbounded read()."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/worktree.py",
+      "description": "Timeout cleanup kills only the immediate git process. A real git shell alias running a sleeping Python child with timeout=1 raised after 21.01 seconds, leaving both the shell and Python child alive and two drain threads blocked on inherited pipes. The audit subsequently killed the remaining process group.",
+      "suggestion": "Terminate and reap the process tree using platform-appropriate process groups or job objects, and include drain completion in the timeout budget."
+    },
+    {
+      "severity": "medium",
+      "file": "orchestrator/sandbox/backend.py",
+      "description": "The archive timeout applies only to proc.wait(), reached after blocking stdout reads finish. An injected non-producing child left tar_from_git() blocked until the external three-second watchdog terminated the group. Inspection confirms the 600-second timeout is never entered while stdout.read() remains blocked.",
+      "suggestion": "Enforce a deadline during archive streaming and terminate the producer, finish pipe cleanup, and remove the partial archive when it expires."
+    }
+  ],
+  "valid": true,
+  "reviewed_sha": "",
+  "reviewer": "",
+  "config_hash": ""
+}
