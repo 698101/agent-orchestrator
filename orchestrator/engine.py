@@ -22,7 +22,7 @@ from .sandbox.backend import BrokerLimits, Limits, SandboxUnavailable, build_exe
 from .workers import base as worker_base
 from .budget import BudgetExceeded, BudgetManager, IterationLimitReached
 from .config import LOCAL_PROFILE, OrchestratorConfig
-from .subscription import contains_secret, require_attestation
+from .subscription import contains_secret, dedicated_codex_home, require_attestation
 from .models import (
     AttemptPhase,
     AttemptSummary,
@@ -224,6 +224,10 @@ class Orchestrator:
                     raise WorkerUnavailable("Claude tools must retain the restricted file/test-runner profile")
             if isinstance(worker, CodexWorker) and (worker.cfg.runtime != "wsl" or not worker.cfg.wsl.isolate_filesystem):
                 raise WorkerUnavailable("real Codex requires WSL filesystem and process isolation")
+            if isinstance(worker, CodexWorker) and not dedicated_codex_home(worker.cfg.wsl.codex_home):
+                # F3: the interactive ~/.codex (personal sessions, history) must never be mounted into a run.
+                raise WorkerUnavailable("real Codex requires a dedicated CODEX_HOME (workers.codex.wsl.codex_home), "
+                                        "not the interactive ~/.codex")
             # Check actual auth on EVERY dispatch, including resume (never cache billing identity).
             ok, _ = await worker.check_available()
             if not ok:

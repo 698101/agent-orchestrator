@@ -22,6 +22,14 @@ def require_attestation(cfg: ZeroSpendConfig, provider: str) -> None:
             "If credit consumption cannot be disabled, do not attest or run.") from None
 
 
+def dedicated_codex_home(path: str | None) -> bool:
+    """F3: orchestrated Codex runs get their own CODEX_HOME (own `codex login`), never the interactive one."""
+    if not path or not path.startswith("/") or "\\" in path:
+        return False
+    parts = [p for p in path.split("/") if p]
+    return len(parts) >= 3 and parts[-1] != ".codex" and ".." not in parts  # /home/<user>/<dir> or deeper
+
+
 # DLP tripwire, not a proof of absence of secrets. Do not persist or forward a matched value.
 _SECRET_VALUE = re.compile(
     r"(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|"
