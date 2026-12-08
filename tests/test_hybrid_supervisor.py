@@ -304,7 +304,7 @@ def test_repair_uses_challenger_and_keeps_original_acceptance(scenario):
     scenario.tasks[0].id='repair-1'; scenario.tasks=scenario.tasks[:1]
     scenario.tasks[0].depends_on=[]
     calls=[]
-    async def dispatch(worker,op,rnd,step,prompt,schema):
+    async def dispatch(worker,op,rnd,step,prompt,schema,parse=None):
         calls.append((worker,op,rnd,step))
         return WorkerResult(worker=worker,ok=True,structured=encode_plan(scenario) if step.startswith('draft') else APPROVE)
     sup=HybridSupervisor(SupervisorConfig(),dispatch,lambda plan:None,lambda *a:pytest.fail('unexpected escalation'),3)
@@ -378,3 +378,37 @@ def test_archive_export_deletes_partial_on_disk_full(repo,tmp_path,monkeypatch):
     monkeypatch.setattr(backend,'open',lambda *a,**kw:Broken(),raising=False)
     with pytest.raises(SandboxUnavailable,match='ENOSPC'): backend.tar_from_git(repo,dest)
     assert not dest.exists()
+
+
+@pytest.mark.parametrize('failure', ['malformed', 'run_failed', 'invalid_plan'])
+def test_failed_supervisor_call_is_not_cached_and_retry_needs_human(repo, cfg, scenario, failure):
+    """Audit fix: unusable/failed planner output must not become a permanent cached result."""
+    cfg.approvals.policy['retry_failed_supervisor'] = 'auto'  # forced to ask regardless
+    count = 0
+    assigned = []
+    def flaky(req):
+        nonlocal count
+        count += 1
+        if count == 1:
+            if failure == 'malformed':
+                return FakeAction(structured={'tasks': 'not a plan'})
+            if failure == 'run_failed':
+                return FakeAction(ok=False, message='cli crashed')
+            bad = assigned[0].model_copy(deep=True)
+            bad.tasks[0].depends_on = [bad.tasks[0].id]  # cycle: fails engine validation
+            return FakeAction(structured=encode_plan(bad))
+        return FakeAction(structured=encode_plan(assigned[0]))
+    o, plan = make(repo, cfg, scenario, planner_action=flaky)
+    assigned.append(plan)
+    pid = run(o.start(plan.objective))
+    assert o.store.get_project(pid)['status'] == 'failed'
+    assert o.store._exec('SELECT status FROM supervisor_calls').fetchone()[0] == 'failed'
+    run(o.resume(pid))  # must ask, not silently reuse or re-run
+    assert o.store.get_project(pid)['status'] == 'awaiting_approval'
+    a = o.store.approvals(pid, 'pending')[0]
+    assert a['category'] == 'retry_failed_supervisor'
+    assert len(supervisors(o)) == 1
+    o.store.decide_approval(a['id'], True)
+    run(o.resume(pid))
+    assert o.store.get_project(pid)['status'] == 'completed', dict(o.store.get_project(pid))
+    assert len(supervisors(o)) == 3  # failed draft + retried draft + challenge

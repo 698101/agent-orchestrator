@@ -177,8 +177,9 @@ class Orchestrator:
             from .config import HybridSupervisorConfig
             HybridSupervisorConfig.model_validate(self.cfg.supervisor.hybrid.model_dump())
             pid = budget.project_id
-            async def dispatch(worker, op, round_no, step, prompt, schema):
-                return await self._dispatch_supervisor(pid, budget, worker, op, round_no, step, prompt, schema)
+            async def dispatch(worker, op, round_no, step, prompt, schema, parse=None):
+                return await self._dispatch_supervisor(pid, budget, worker, op, round_no, step, prompt, schema,
+                                                       parse=parse)
             def validate(plan):
                 self._validate_hybrid_plan(pid, plan)
             def resolve(plan, challenge):
@@ -203,7 +204,7 @@ class Orchestrator:
     def _human_gate(self, pid):
         policy = self.cfg.approvals.model_copy(deep=True)
         # Never let policy=auto grant model disagreement or uncertain-call replay.
-        for category in ("plan_disagreement", "retry_uncertain_supervisor"):
+        for category in ("plan_disagreement", "retry_uncertain_supervisor", "retry_failed_supervisor"):
             if policy.policy.get(category) != "deny":
                 policy.policy[category] = "ask"
         return ApprovalGate(policy, self.store, pid, self.approval_prompt)
@@ -261,7 +262,9 @@ class Orchestrator:
         if any(t.id.casefold() in {i.casefold() for i in existing} for t in plan.tasks):
             raise SupervisorError("repair plan reuses existing task IDs")
 
-    async def _dispatch_supervisor(self, pid, budget, worker, op, round_no, step, prompt, schema):
+    async def _dispatch_supervisor(self, pid, budget, worker, op, round_no, step, prompt, schema, parse=None):
+        """`parse(result)` raises if the output is unusable. Such a call (like a failed run) is checkpointed as
+        `failed`: it is never silently reused or re-run; a retry needs a bound human approval."""
         self._check_pause(pid)
         if self.integrity.verify():
             raise SecurityHalt("controls changed before supervisor dispatch")
@@ -280,11 +283,14 @@ class Orchestrator:
         cp = self.store.supervisor_call(pid, key)
         if cp and cp["status"] == "complete":
             cached = WorkerResult.model_validate_json(cp["result_json"])
-            if not cached.ok:
-                raise SupervisorError("supervisor call failed; completed failure checkpoint retained")
-            return cached
+            if cached.ok:
+                return cached
         if cp and cp["status"] == "blocked":
             raise SecurityHalt("supervisor checkpoint rejected; inspect controls/output before proceeding")
+        if cp and (cp["status"] == "failed" or cp["status"] == "complete"):  # "complete"+not ok: legacy rows
+            self._human_gate(pid).require("retry_failed_supervisor", f"{key}:{cp['ledger_id']}",
+                f"{worker} {op}/{step} failed or returned unusable output (see `orch supervisor-calls`); "
+                "retry consumes subscription allowance.")
         if cp and cp["status"] == "dispatched":
             self._human_gate(pid).require("retry_uncertain_supervisor", f"{key}:{cp['ledger_id']}",
                 f"{worker} {op}/{step} outcome unknown; retry consumes subscription allowance. "
@@ -312,20 +318,30 @@ class Orchestrator:
                 changed = self.wt.head(path) != head or bool(self.wt.status_porcelain(path))
                 unsafe = changed or bool(self.integrity.verify()) or contains_secret(res.model_dump_json())
                 status = "blocked" if unsafe else ("unavailable" if res.rate_limited else "complete")
+                if status == "complete" and not res.ok:
+                    status = "failed"
+                elif status == "complete" and parse is not None:
+                    try:
+                        parse(res)
+                    except SecurityHalt:
+                        raise
+                    except Exception:
+                        status = "failed"
                 with self.store.transaction():
                     self.store._exec("UPDATE ledger SET input_tokens=?,output_tokens=?,cache_read_tokens=?,"
                         "cache_write_tokens=?,note=? WHERE id=?",
                         (res.usage.input_tokens, res.usage.output_tokens, res.usage.cache_read_tokens,
                          res.usage.cache_write_tokens, f"{status}; subscription billing unverified", ledger_id))
                     self.store.save_supervisor_call(pid, key, worker, status,
-                        res.model_dump() if status == "complete" else None, ledger_id)
+                        res.model_dump() if status in ("complete", "failed") else None, ledger_id)
                 if unsafe:
                     raise SecurityHalt("supervisor modified files/controls or returned suspected secrets")
                 if res.rate_limited:
                     self._limit(pid, worker)
                     raise WorkerUnavailable(f"{worker}: provider usage/auth limit; manual resume required")
-                if not res.ok:
-                    raise SupervisorError("supervisor call failed; completed failure checkpoint retained")
+                if status == "failed":
+                    raise SupervisorError(f"{worker} {op}/{step}: failed or unusable output; inspect with "
+                                          "`orch supervisor-calls`, then `orch resume` asks before retrying")
                 self.store.clear_provider_limit(pid, worker)
                 return res
         finally:
