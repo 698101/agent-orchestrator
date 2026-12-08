@@ -244,7 +244,7 @@ class BudgetManager:
             input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
             cache_read_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens,
             cost_usd=cost if billable else 0.0, billable=int(billable), simulated=int(simulated),
-            note=note if billable else (f"notional ${cost:.4f} (subscription, not billed) " + note).strip(),
+            note=note if billable else (f"notional ${cost:.4f} (subscription; provider billing unverified) " + note).strip(),
         )
         return cost
 

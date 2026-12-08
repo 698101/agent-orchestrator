@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 
 from ..config import ClaudeWorkerConfig, SecurityConfig
@@ -48,7 +49,15 @@ class ClaudeCodeWorker(Worker):
             "--no-session-persistence",
             "--disable-slash-commands",
         ]
-        if req.read_only or req.role == WorkerRole.REVIEW:
+        # Explicit boundaries; CLI permission defaults are not a containment guarantee.
+        argv += ["--settings", json.dumps({"permissions": {
+            "blockReadsOutsideWorkingDirectories": True,
+            "blockWritesOutsideWorkingDirectories": True,
+            "deny": ["Read(./.git)", "Read(./.git/**)", "Read(./.orch/**)",
+                     "Edit(./.git)", "Edit(./.git/**)", "Edit(./.orch/**)"]}})]
+        if req.role == WorkerRole.SUPERVISE:
+            argv += ["--tools", "", "--permission-mode", "dontAsk"]
+        elif req.read_only or req.role == WorkerRole.REVIEW:
             argv += ["--tools", self.cfg.review_tools, "--permission-mode", "dontAsk"]
         else:
             # acceptEdits: file edits allowed only inside cwd; Bash limited to the allowlist.
@@ -76,13 +85,19 @@ class ClaudeCodeWorker(Worker):
             info = json.loads(res.stdout)
         except json.JSONDecodeError:
             return False, f"could not parse `claude auth status`: {res.stdout[:200]} {res.stderr[:200]}"
+        if res.returncode != 0 or not isinstance(info, dict):
+            return False, "claude auth status failed"
         if not info.get("loggedIn"):
             return False, "claude is not logged in (run `claude auth login`)"
         method = info.get("authMethod", "")
         if method != "claude.ai":
             # Anything else (API key, console) would incur per-token API charges.
             return False, f"claude auth method is {method!r}; subscription (claude.ai) login required"
-        return True, f"logged in via {method}"
+        version = await run_process([exe, "--version"], cwd=".", env=env, timeout_s=30)
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", version.stdout.strip())
+        if version.returncode != 0 or not match or tuple(map(int, match.groups())) < (2, 1, 314):
+            return False, "Claude Code >= 2.1.314 required for explicit file boundaries"
+        return True, f"logged in via {method}; file-boundary capable CLI"
 
     async def run(self, req: WorkerRequest) -> WorkerResult:
         argv = self.build_argv(req)

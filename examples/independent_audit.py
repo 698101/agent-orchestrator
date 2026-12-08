@@ -42,6 +42,8 @@ Respond ONLY with JSON matching the provided schema."""
 async def main(worker_name: str, out: Path | None, prompt_file: Path | None = None) -> int:
     prompt = prompt_file.read_text(encoding="utf-8") if prompt_file else PROMPT
     cfg = load_config(None)
+    from orchestrator.subscription import require_attestation
+    require_attestation(cfg.zero_spend, worker_name)
     worker = build_workers(cfg)[worker_name]
     ok, info = await worker.check_available()
     print(f"[{worker_name}] {info}")

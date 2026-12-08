@@ -12,7 +12,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class _Cfg(BaseModel):
@@ -65,8 +65,30 @@ class AnthropicSupervisorConfig(_Cfg):
     request_timeout_s: float = 900.0  # live transport only; a timed-out request becomes UNCERTAIN spend
 
 
+class HybridSupervisorConfig(_Cfg):
+    planner: Literal["claude", "codex"] = "claude"
+    challenger: Literal["claude", "codex"] = "codex"
+    max_plan_rounds: int = Field(default=2, ge=1, le=3)
+    timeout_s: float = Field(default=900, gt=0, le=3600)
+
+    @model_validator(mode="after")
+    def independent(self):
+        if self.planner == self.challenger:
+            raise ValueError("planner and challenger must differ")
+        return self
+
+
+class ZeroSpendConfig(_Cfg):
+    # No opt-out in this deployment. This is an operator declaration, NOT a billing API.
+    enabled: Literal[True] = True
+    claude_overage_disabled_at: str | None = None
+    codex_overage_disabled_at: str | None = None
+    attestation_max_age_hours: int = Field(default=24, ge=1, le=24)
+
+
 class SupervisorConfig(_Cfg):
-    kind: Literal["mock", "anthropic"] = "mock"
+    kind: Literal["mock", "anthropic", "hybrid"] = "mock"
+    hybrid: HybridSupervisorConfig = Field(default_factory=HybridSupervisorConfig)
     # Default role -> worker preference used by the mock supervisor.
     prefer: dict[str, str] = Field(default_factory=lambda: {"implement": "codex", "review": "claude"})
     rotate_after_failures: int = 2  # switch implementer after this many failed attempts
@@ -199,7 +221,10 @@ class OrchestratorConfig(_Cfg):
     state_dir: str = ".orch"  # relative to the target repo
     base_branch: str | None = None  # detected when None
     integration_branch: str = "orch/integration"
-    max_concurrency: int = 2
+    max_concurrency: int = Field(default=2, ge=1, le=8)
+    max_project_rounds: int = Field(default=3, ge=1, le=10)
+    max_task_attempts: int = Field(default=5, ge=1, le=10)
+    zero_spend: ZeroSpendConfig = Field(default_factory=ZeroSpendConfig)
     supervisor: SupervisorConfig = Field(default_factory=SupervisorConfig)
     workers: WorkersConfig = Field(default_factory=WorkersConfig)
     fake_workers: FakeWorkerConfig = Field(default_factory=FakeWorkerConfig)
@@ -207,6 +232,12 @@ class OrchestratorConfig(_Cfg):
     approvals: ApprovalConfig = Field(default_factory=ApprovalConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
+
+    @model_validator(mode="after")
+    def no_paid_transport(self):
+        if self.supervisor.anthropic.enabled or self.supervisor.anthropic.transport == "live":
+            raise ValueError("zero-spend deployment: live Fable/Anthropic transport is prohibited")
+        return self
 
 
 # Machine profile: worker runtime details for this computer (e.g. Codex lives in WSL).

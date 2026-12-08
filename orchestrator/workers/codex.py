@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -44,6 +45,8 @@ def codex_exec_args(sandbox: str, workdir: str, last_msg: str, schema_path: str 
         "--color", "never",
         "--sandbox", sandbox,  # workspace-write: writes limited to cwd (+tmp), no network
         "--ephemeral",
+        "-c", 'forced_login_method="chatgpt"',
+        "-c", 'model_provider="openai"',
         "--ignore-user-config",  # no user plugins/MCP; auth still read from CODEX_HOME
         "--skip-git-repo-check",
         "-C", workdir,
@@ -63,7 +66,9 @@ def parse_login_status(text: str) -> tuple[bool, str]:
         return False, f"codex not logged in: {text[:200]}"
     if "api key" in low:
         return False, "codex is using an API key; ChatGPT subscription login required"
-    return True, text.strip().splitlines()[-1] if text.strip() else "ok"
+    if not re.search(r"^logged in (?:using|with) chatgpt\b", low, re.MULTILINE):
+        return False, "codex login method is unknown; explicit ChatGPT subscription login required"
+    return True, "logged in using ChatGPT"
 
 
 class CodexWorker(Worker):
@@ -79,7 +84,7 @@ class CodexWorker(Worker):
 
     @staticmethod
     def _sandbox(req: WorkerRequest) -> str:
-        return "read-only" if (req.read_only or req.role == WorkerRole.REVIEW) else "workspace-write"
+        return "read-only" if (req.read_only or req.role in (WorkerRole.REVIEW, WorkerRole.SUPERVISE)) else "workspace-write"
 
     # kept for the native runtime (and its tests)
     def build_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None) -> list[str]:

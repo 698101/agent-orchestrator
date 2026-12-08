@@ -69,9 +69,12 @@ async def verify(name: str, worker) -> bool:
 
 
 async def main(names: list[str]) -> int:
-    workers = build_workers(load_config(None))  # includes local.toml machine profile
+    from orchestrator.subscription import require_attestation
+    cfg = load_config(None)
+    workers = build_workers(cfg)  # includes local.toml machine profile
     results = {}
     for n in names or list(workers):
+        require_attestation(cfg.zero_spend, n)
         results[n] = await verify(n, workers[n])
     print("RESULT", results)
     return 0 if all(results.values()) else 1

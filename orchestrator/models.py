@@ -118,6 +118,7 @@ class TokenUsage(StrictModel):
 class WorkerRole(str, Enum):
     IMPLEMENT = "implement"
     REVIEW = "review"
+    SUPERVISE = "supervise"
 
 
 class WorkerRequest(StrictModel):

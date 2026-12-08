@@ -107,6 +107,23 @@ CREATE TABLE IF NOT EXISTS api_reservations (
     created TEXT NOT NULL,
     updated TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS supervisor_calls (
+    project_id TEXT NOT NULL,
+    call_key TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT,
+    ledger_id INTEGER,
+    updated TEXT NOT NULL,
+    PRIMARY KEY (project_id, call_key)
+);
+CREATE TABLE IF NOT EXISTS provider_limits (
+    project_id TEXT NOT NULL,
+    worker TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (project_id, worker)
+);
 CREATE TABLE IF NOT EXISTS control_hashes (
     path TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL,
@@ -143,6 +160,23 @@ class StateStore:
 
     def _exec(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         return self.conn.execute(sql, tuple(params))
+
+    def supervisor_call(self, pid: str, key: str):
+        return self._exec("SELECT * FROM supervisor_calls WHERE project_id=? AND call_key=?", (pid, key)).fetchone()
+
+    def save_supervisor_call(self, pid: str, key: str, worker: str, status: str,
+                             result: dict | None = None, ledger_id: int | None = None):
+        self._exec("INSERT OR REPLACE INTO supervisor_calls VALUES (?,?,?,?,?,?,?)",
+                   (pid, key, worker, status, json.dumps(result) if result is not None else None, ledger_id, utcnow()))
+
+    def provider_limit(self, pid: str, worker: str, reason: str):
+        self._exec("INSERT OR REPLACE INTO provider_limits VALUES (?,?,?,?)", (pid, worker, utcnow(), reason))
+
+    def clear_provider_limit(self, pid: str, worker: str):
+        self._exec("DELETE FROM provider_limits WHERE project_id=? AND worker=?", (pid, worker))
+
+    def provider_limits(self, pid: str):
+        return list(self._exec("SELECT * FROM provider_limits WHERE project_id=? ORDER BY worker", (pid,)))
 
     # ------------------------------------------------------------ projects
 

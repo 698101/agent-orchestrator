@@ -22,6 +22,7 @@ from .sandbox.backend import BrokerLimits, Limits, SandboxUnavailable, build_exe
 from .workers import base as worker_base
 from .budget import BudgetExceeded, BudgetManager, IterationLimitReached
 from .config import LOCAL_PROFILE, OrchestratorConfig
+from .subscription import contains_secret, require_attestation
 from .models import (
     AttemptPhase,
     AttemptSummary,
@@ -169,9 +170,170 @@ class Orchestrator:
         return ApprovalGate(self.cfg.approvals, self.store, pid, self.approval_prompt)
 
     def _supervisor(self, budget: BudgetManager) -> Supervisor:
-        return self._supervisor_override or build_supervisor(self.cfg.supervisor, budget, self.scenario)
+        if self._supervisor_override is not None:
+            return self._supervisor_override
+        if self.cfg.supervisor.kind == "hybrid":
+            from .supervisor.hybrid import HybridSupervisor
+            from .config import HybridSupervisorConfig
+            HybridSupervisorConfig.model_validate(self.cfg.supervisor.hybrid.model_dump())
+            pid = budget.project_id
+            async def dispatch(worker, op, round_no, step, prompt, schema):
+                return await self._dispatch_supervisor(pid, budget, worker, op, round_no, step, prompt, schema)
+            def validate(plan):
+                self._validate_hybrid_plan(pid, plan)
+            def resolve(plan, challenge):
+                blob = json.dumps({"plan": plan.model_dump(), "challenge": challenge.model_dump(),
+                                   "head": self.wt.head(self.wt.integration_path()),
+                                   "config": self._supervisor_config()}, sort_keys=True)
+                key = hashlib.sha256(blob.encode()).hexdigest()
+                self.store.log_event(pid, "plan_disagreement", key, json.loads(blob))
+                self._human_gate(pid).require("plan_disagreement", key,
+                    "Review the plan_disagreement event with this digest (orch supervisor-calls) before approving. "
+                    f"Digest {key}; {challenge.summary[:500]}")
+            return HybridSupervisor(self.cfg.supervisor, dispatch, validate, resolve, self.cfg.max_project_rounds)
+        return build_supervisor(self.cfg.supervisor, budget, self.scenario)
+
+    def _supervisor_config(self):
+        data = self.cfg.model_dump()
+        # Renewing billing attestations must not repeat completed inference. All semantic controls stay bound.
+        for key in ("claude_overage_disabled_at", "codex_overage_disabled_at"):
+            data["zero_spend"].pop(key, None)
+        return data
+
+    def _human_gate(self, pid):
+        policy = self.cfg.approvals.model_copy(deep=True)
+        # Never let policy=auto grant model disagreement or uncertain-call replay.
+        for category in ("plan_disagreement", "retry_uncertain_supervisor"):
+            if policy.policy.get(category) != "deny":
+                policy.policy[category] = "ask"
+        return ApprovalGate(policy, self.store, pid, self.approval_prompt)
+
+    async def _worker_preflight(self, name: str) -> None:
+        from .workers.claude_code import ClaudeCodeWorker
+        from .workers.codex import CodexWorker
+        worker = self.workers[name]
+        if isinstance(worker, (ClaudeCodeWorker, CodexWorker)):
+            require_attestation(self.cfg.zero_spend, worker.name)
+            if not self.cfg.sandbox.require_strong_isolation or self.cfg.sandbox.backend != "wsl-sandbox":
+                raise WorkerUnavailable("real workers require the trusted isolated validation backend")
+            if isinstance(worker, ClaudeCodeWorker):
+                if (worker.cfg.test_runner not in ("sandbox", "none") or
+                    set(worker.cfg.review_tools.split(",")) - {"Read", "Glob", "Grep"} or
+                    set(worker.cfg.implement_tools.split(",")) - {"Read", "Edit", "Write", "Glob", "Grep", "Bash"}):
+                    raise WorkerUnavailable("Claude tools must retain the restricted file/test-runner profile")
+            if isinstance(worker, CodexWorker) and (worker.cfg.runtime != "wsl" or not worker.cfg.wsl.isolate_filesystem):
+                raise WorkerUnavailable("real Codex requires WSL filesystem and process isolation")
+            # Check actual auth on EVERY dispatch, including resume (never cache billing identity).
+            ok, _ = await worker.check_available()
+            if not ok:
+                raise WorkerUnavailable(f"{name}: subscription authentication or CLI boundary check failed")
+
+    def _limit(self, pid, worker):
+        # Provider output may contain tokens or prompt text. Store a fixed diagnostic only.
+        self.store.provider_limit(pid, worker, "provider usage/auth limit; check account usage; manual resume only")
+        self._halt = True  # stop queued tasks; active work checkpoints normally
+
+    def _validate_hybrid_plan(self, pid, plan):
+        available = self._available or list(self.workers)
+        existing = {r["id"] for r in self.store.tasks(pid)}
+        self._validate_plan(plan, available, existing_ids=existing)
+        if not plan.tasks or len(plan.tasks) > 32:
+            raise SupervisorError("hybrid plans require 1..32 tasks")
+        if not plan.project_acceptance or not plan.project_hidden_files:
+            raise SupervisorError("hybrid plans require project criteria and hidden tests")
+        for task in plan.tasks:
+            if not task.acceptance or not task.hidden_files or task.reviewer not in available:
+                raise SupervisorError("hybrid tasks require acceptance, hidden tests and independent reviewers")
+        for files in [plan.project_hidden_files, *(t.hidden_files for t in plan.tasks)]:
+            if sum(len(v.encode()) for v in files.values()) > 128_000:
+                raise SupervisorError("hidden test payload too large")
+            from .validation import expected_hidden_tests
+            try:
+                if not expected_hidden_tests(files):
+                    raise SupervisorError("hidden files must define discoverable tests")
+            except (SyntaxError, ValueError, RecursionError):
+                raise SupervisorError("invalid hidden-test source") from None
+            for path in files:
+                norm = safe_relpath(path).casefold()
+                if protected_changes([norm], [".git", ".git/**", ".orch", ".orch/**",
+                    self.cfg.state_dir, self.cfg.state_dir + "/**", "orchestrator.toml", ".github/workflows/**", "_orch/**"]):
+                    raise SupervisorError("hidden test path conflicts with a protected control")
+        if any(t.id.casefold() in {i.casefold() for i in existing} for t in plan.tasks):
+            raise SupervisorError("repair plan reuses existing task IDs")
+
+    async def _dispatch_supervisor(self, pid, budget, worker, op, round_no, step, prompt, schema):
+        self._check_pause(pid)
+        if self.integrity.verify():
+            raise SecurityHalt("controls changed before supervisor dispatch")
+        if worker not in (self._available or []):
+            raise WorkerUnavailable(f"{worker}: both hybrid providers must be available")
+        if len(prompt.encode()) > 512_000 or contains_secret(prompt):
+            raise SecurityHalt("supervisor input rejected: size limit or suspected secret")
+        self.wt.ensure_integration()
+        head = self.wt.head(self.wt.integration_path())
+        binding = {"op": op, "round": round_no, "step": step, "worker": worker, "head": head,
+                   "prompt": prompt, "schema": schema, "config": self._supervisor_config(),
+                   "code": {str(Path(p).relative_to(PACKAGE_DIR)): h
+                            for p, h in self.integrity.baseline.items()
+                            if PACKAGE_DIR in Path(p).parents}}
+        key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        cp = self.store.supervisor_call(pid, key)
+        if cp and cp["status"] == "complete":
+            cached = WorkerResult.model_validate_json(cp["result_json"])
+            if not cached.ok:
+                raise SupervisorError("supervisor call failed; completed failure checkpoint retained")
+            return cached
+        if cp and cp["status"] == "blocked":
+            raise SecurityHalt("supervisor checkpoint rejected; inspect controls/output before proceeding")
+        if cp and cp["status"] == "dispatched":
+            self._human_gate(pid).require("retry_uncertain_supervisor", f"{key}:{cp['ledger_id']}",
+                f"{worker} {op}/{step} outcome unknown; retry consumes subscription allowance. "
+                "Completed checkpoints are retained. Approve only after inspecting the interrupted call.")
+        await self._worker_preflight(worker)
+        calls = self.store._exec("SELECT COUNT(*) FROM ledger WHERE project_id=? AND source LIKE 'worker:%:supervise'",
+                                 (pid,)).fetchone()[0]
+        if calls >= self.cfg.budget.max_supervisor_calls:
+            raise IterationLimitReached("supervisor call limit reached")
+        budget.check_worker_run()
+        try:
+            # Count BEFORE launch, even if the process dies before returning any usage.
+            with self.store.transaction():
+                self.store.add_ledger(pid, source=f"worker:{worker}:supervise", model=worker,
+                    billable=0, simulated=0, note=f"dispatched {op}/{round_no}/{step}; billing unverified")
+                ledger_id = self.store._exec("SELECT last_insert_rowid()").fetchone()[0]
+                self.store.save_supervisor_call(pid, key, worker, "dispatched", ledger_id=ledger_id)
+            async with self._scratch(head) as path:
+                req = WorkerRequest(task_id=f"supervisor-{op}-{step}", attempt=round_no,
+                    role=WorkerRole.SUPERVISE, read_only=True, prompt=prompt, workdir=str(path),
+                    output_schema=schema, timeout_s=self.cfg.supervisor.hybrid.timeout_s,
+                    proc_dir=str(self.proc_dir))  # no raw supervisor logs (may contain secrets)
+                res = await self.workers[worker].run(req)
+                res.worker = worker  # identity is engine-owned, never accepted from output
+                changed = self.wt.head(path) != head or bool(self.wt.status_porcelain(path))
+                unsafe = changed or bool(self.integrity.verify()) or contains_secret(res.model_dump_json())
+                status = "blocked" if unsafe else ("unavailable" if res.rate_limited else "complete")
+                with self.store.transaction():
+                    self.store._exec("UPDATE ledger SET input_tokens=?,output_tokens=?,cache_read_tokens=?,"
+                        "cache_write_tokens=?,note=? WHERE id=?",
+                        (res.usage.input_tokens, res.usage.output_tokens, res.usage.cache_read_tokens,
+                         res.usage.cache_write_tokens, f"{status}; subscription billing unverified", ledger_id))
+                    self.store.save_supervisor_call(pid, key, worker, status,
+                        res.model_dump() if status == "complete" else None, ledger_id)
+                if unsafe:
+                    raise SecurityHalt("supervisor modified files/controls or returned suspected secrets")
+                if res.rate_limited:
+                    self._limit(pid, worker)
+                    raise WorkerUnavailable(f"{worker}: provider usage/auth limit; manual resume required")
+                if not res.ok:
+                    raise SupervisorError("supervisor call failed; completed failure checkpoint retained")
+                self.store.clear_provider_limit(pid, worker)
+                return res
+        finally:
+            budget.release_worker_run()
 
     def _record_worker(self, budget: BudgetManager, role: str, res) -> None:
+        if res.ok:
+            self.store.clear_provider_limit(budget.project_id, res.worker)
         budget.record(f"worker:{res.worker}:{role}", res.worker, res.usage, billable=False, simulated=False,
                       cost_usd=res.notional_cost_usd or 0.0, note=f"ok={res.ok} {res.duration_s:.0f}s")
 
@@ -293,15 +455,22 @@ class Orchestrator:
         budget = BudgetManager(self.cfg.budget, store, pid)
         for msg in budget.recover():  # reservations left by a crashed process: release unsent, keep uncertain
             self.log(pid, "budget_recovery", msg)
-        supervisor = self._supervisor(budget)
+        self._halt = False
+        self._available = None
         try:
+            if self.cfg.supervisor.anthropic.enabled or self.cfg.supervisor.anthropic.transport == "live":
+                raise SupervisorError("live Fable is prohibited by zero-spend policy")
+            supervisor = self._supervisor(budget)
+            for name in self.workers:
+                await self._worker_preflight(name)
             available = await self.available_workers()
             if not available:
                 raise WorkerUnavailable("no workers available")
             plan = store.get_plan(pid)
             if plan is None:
                 objective = store.get_project(pid)["objective"]
-                files = git(self.repo, "ls-files").splitlines()
+                self.wt.ensure_integration()
+                files = git(self.wt.integration_path(), "ls-files").splitlines()
                 plan = await supervisor.plan(objective, SupervisorContext(available_workers=available, repo_files=files))
                 self._validate_plan(plan, available)
                 store.save_plan_with_tasks(pid, plan, 1)
@@ -335,7 +504,8 @@ class Orchestrator:
             self.log(pid, "interrupted", "run interrupted; state checkpointed, use `orch resume`")
             raise
 
-    def _validate_plan(self, plan: Plan, available: list[str]) -> None:
+    def _validate_plan(self, plan: Plan, available: list[str], existing_ids: set[str] | None = None) -> None:
+        existing_ids = existing_ids or set()
         ids = [t.id for t in plan.tasks]
         if len(set(ids)) != len(ids):
             raise SupervisorError("plan has duplicate task ids")
@@ -345,13 +515,21 @@ class Orchestrator:
         if len(set(folded)) != len(folded):  # Windows/macOS filesystems are case-insensitive
             raise SupervisorError(f"task ids must be unique ignoring case: {ids}")
         for t in plan.tasks:
+            if not 1 <= t.max_attempts <= self.cfg.max_task_attempts:
+                raise SupervisorError("task attempt limit outside engine bounds")
             if t.assignee not in available:
                 raise SupervisorError(f"task {t.id} assigned to unavailable worker {t.assignee}")
             if t.reviewer == t.assignee:
                 raise SupervisorError(f"task {t.id}: reviewer must differ from implementer")
             for d in t.depends_on:
-                if d not in ids:
+                if d not in ids and d not in existing_ids:
                     raise SupervisorError(f"task {t.id} depends on unknown task {d}")
+        pending = {t.id: set(t.depends_on) - existing_ids for t in plan.tasks}
+        while pending:
+            ready = {tid for tid, deps in pending.items() if not deps}
+            if not ready:
+                raise SupervisorError("plan dependency cycle")
+            pending = {tid: deps - ready for tid, deps in pending.items() if tid not in ready}
         for rel in [r for t in plan.tasks for r in t.hidden_files] + list(plan.project_hidden_files):
             try:
                 safe_relpath(rel)
@@ -408,9 +586,10 @@ class Orchestrator:
                     ready.append(r["id"])
             if ready:
                 results = await asyncio.gather(*(guarded(t) for t in ready), return_exceptions=True)
-                for res in results:
-                    if isinstance(res, BaseException):
-                        raise res
+                errors = [res for res in results if isinstance(res, BaseException)]
+                if errors:
+                    # A provider limit takes precedence over queued siblings observing the pause flag.
+                    raise next((e for e in errors if not isinstance(e, Paused)), errors[0])
                 continue
             if any(s in (TaskStatus.PENDING.value, TaskStatus.RUNNING.value) for s in status.values()):
                 raise SupervisorError("deadlock: pending tasks with unsatisfiable dependencies")
@@ -419,6 +598,8 @@ class Orchestrator:
                 return
             if decision.new_tasks:
                 rnd = self.store.get_project(pid)["round"] + 1
+                if rnd > self.cfg.max_project_rounds:
+                    raise SupervisorError("engine project round limit reached")
                 available = await self.available_workers()
                 existing_ids = {r["id"].casefold() for r in self.store.tasks(pid)}
                 batch: list[TaskSpec] = []
@@ -433,6 +614,8 @@ class Orchestrator:
                     if t.id.casefold() in existing_ids or t.id.casefold() in {b.id.casefold() for b in batch}:
                         raise SupervisorError(f"supervisor re-used task id {t.id}")
                     batch.append(self._default_assign(t, available))
+                self._validate_plan(Plan(objective=plan.objective, tasks=batch), available,
+                                    existing_ids={r["id"] for r in self.store.tasks(pid)})
                 self.store.add_round_tasks(pid, rnd, batch)  # round + all tasks in one transaction
                 for t in batch:
                     self.log(pid, "task_added", f"round {rnd}: {t.id} -> {t.assignee}")
@@ -491,6 +674,38 @@ class Orchestrator:
                 continue
             return
 
+    def _preserve_partial(self, pid: str, tid: str, attempt: int, path: Path) -> None:
+        """Save interrupted source bytes before reset. Never execute or automatically reapply this artifact."""
+        import os
+        import uuid
+        import zipfile
+        from .worktree import safe_join
+        directory = self.state_dir / "recovery" / pid
+        directory.mkdir(parents=True, exist_ok=True)
+        artifact = directory / f"{tid}-a{attempt}-{uuid.uuid4().hex[:12]}.zip"
+        temporary = artifact.with_suffix(".partial")
+        total = 0
+        # Index + untracked source, excluding ignored build output, .git and .orch.
+        names = git(path, "ls-files", "-z", "-co", "--exclude-standard", strip=False).split("\0")
+        try:
+            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for name in sorted(set(n for n in names if n)):
+                    if protected_changes([name.casefold()], [".git", ".git/**", ".orch", ".orch/**"]):
+                        continue
+                    target = safe_join(path, name)  # symlink/junction/path escapes fail closed
+                    if not target.is_file():
+                        continue  # deletions are recorded by the binary patch below
+                    total += target.stat().st_size
+                    if total > 200_000_000:
+                        raise SecurityHalt("partial-work recovery exceeds 200 MB; worktree retained, reset refused")
+                    archive.write(target, arcname="source/" + name.replace("\\", "/"))
+                archive.writestr("changes.patch", git(path, "diff", "HEAD", "--binary", strip=False))
+            os.replace(temporary, artifact)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        self.store.log_event(pid, "partial_work_preserved", str(artifact), {"task": tid, "attempt": attempt})
+
     async def _run_attempt(self, pid: str, spec: TaskSpec, n: int, implementer: str, reviewer: str | None,
                            feedback: str, resume_phase: AttemptPhase | None, supervisor: Supervisor,
                            budget: BudgetManager) -> TaskDecision:
@@ -513,6 +728,7 @@ class Orchestrator:
             if resume_phase == AttemptPhase.STARTED:
                 base_sha = self.store.attempt(pid, tid, n)["base_sha"]
                 gate.require("reset_worktree", f"{pid}/{tid}/{n}", f"discard partial work in {path}")
+                self._preserve_partial(pid, tid, n, path)
                 self.wt.discard_uncommitted(path, base_sha)  # back to the attempt's base, not current HEAD
             else:
                 async with self.wt.lock:
@@ -531,12 +747,14 @@ class Orchestrator:
                                 log_path=str(log_base) + f"-implement-{implementer}.log",
                                 proc_dir=str(self.proc_dir))
             try:
+                await self._worker_preflight(implementer)
                 res = await self.workers[implementer].run(req)
             finally:
                 budget.release_worker_run()
             if res.rate_limited:
                 self._record_worker(budget, "implement", res)
-                raise WorkerUnavailable(f"{implementer}: {res.error}")
+                self._limit(pid, implementer)
+                raise WorkerUnavailable(f"{implementer}: provider usage/auth limit")
             ev = TaskEvidence(task=spec, attempt=n, implementer=implementer, reviewer=reviewer,
                               implementer_ok=res.ok, implementer_message=res.final_message or (res.error or ""),
                               available_workers=available)
@@ -830,12 +1048,14 @@ class Orchestrator:
                                     log_path=str(log_base) + f"-review-{reviewer}-{try_no}.log",
                                     proc_dir=str(self.proc_dir))
                 try:
+                    await self._worker_preflight(reviewer)
                     res = await self.workers[reviewer].run(req)
                 finally:
                     budget.release_worker_run()
                 if res.rate_limited:
                     self._record_worker(budget, "review", res)
-                    raise WorkerUnavailable(f"{reviewer}: {res.error}")
+                    self._limit(pid, reviewer)
+                    raise WorkerUnavailable(f"{reviewer}: provider usage/auth limit")
                 # Persist the completed review (and its usage) BEFORE any post-check: a crash from here on
                 # must not run the reviewer again.
                 with self.store.transaction():

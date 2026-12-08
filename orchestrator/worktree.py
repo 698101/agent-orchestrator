@@ -81,17 +81,27 @@ def run_bounded(argv: list[str], cwd: str | Path, *, out_limit: int, err_limit: 
     out_keep: list = []
     err_keep: list = []
     over = threading.Event()
+    errors = []
+    failed = threading.Event()
+
+    def guarded(fn, *args):
+        try:
+            fn(*args)
+        except BaseException as exc:
+            errors.append(exc)
+            failed.set()
+
     if out_sink is None:
-        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_limit, out_keep, over), daemon=True)
+        t_out = threading.Thread(target=guarded, args=(_drain, proc.stdout, out_limit, out_keep, over), daemon=True)
     else:
-        t_out = threading.Thread(target=out_sink, args=(proc.stdout, over), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_limit, err_keep, None), daemon=True)
+        t_out = threading.Thread(target=guarded, args=(out_sink, proc.stdout, over), daemon=True)
+    t_err = threading.Thread(target=guarded, args=(_drain, proc.stderr, err_limit, err_keep, None), daemon=True)
     t_out.start()
     t_err.start()
     deadline = time.monotonic() + timeout
     timed_out = False
     while True:
-        if over.is_set():
+        if over.is_set() or failed.is_set():
             break
         if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
             break
@@ -99,7 +109,7 @@ def run_bounded(argv: list[str], cwd: str | Path, *, out_limit: int, err_limit: 
             timed_out = True
             break
         time.sleep(0.01)
-    if over.is_set() or timed_out:
+    if over.is_set() or failed.is_set() or timed_out:
         _kill_tree(proc)
     # pipes held by surviving descendants must not hang us: bounded joins, then fail closed
     for t in (t_out, t_err):
@@ -112,6 +122,8 @@ def run_bounded(argv: list[str], cwd: str | Path, *, out_limit: int, err_limit: 
     if t_out.is_alive() or t_err.is_alive():
         _kill_tree(proc)
         raise GitError(f"{' '.join(argv[:3])}: output pipes still held after the process exited (descendants)")
+    if errors:
+        raise GitError(f"command output capture failed: {type(errors[0]).__name__}: {errors[0]}") from errors[0]
     if timed_out:
         raise GitError(f"{' '.join(argv[:3])} timed out after {timeout:.0f}s in {cwd}")
     # the overflow flag is checked AFTER the readers finished: a fast exit can never hide an overflow

@@ -30,6 +30,8 @@ _SECRET_PATTERNS = re.compile(
 # Claude Code from subscription auth to pay-per-token API billing.
 _HARD_DENY = {
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
+    "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GH_TOKEN",
 }
 # Nested-session markers from a parent Claude Code process.
@@ -57,7 +59,7 @@ def build_worker_env(cfg: SecurityConfig, extra: dict[str, str] | None = None, s
     env["PYTHONUTF8"] = "1"
     env["NO_COLOR"] = "1"
     for k, v in (extra or {}).items():
-        if k.upper() in _HARD_DENY:
+        if k.upper() in _HARD_DENY or _SECRET_PATTERNS.search(k):
             raise ValueError(f"refusing to pass credential variable {k} to a worker")
         env[k] = v
     return env

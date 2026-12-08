@@ -19,14 +19,14 @@ CONFIG_TEMPLATE = """# Orchestrator configuration. This file lives outside every
 max_concurrency = 2
 
 [supervisor]
-kind = "mock"            # "mock" | "anthropic"
+kind = "mock"            # "mock" | "hybrid" | "anthropic" (simulated only)
 
 [supervisor.prefer]
 implement = "codex"
 review = "claude"
 
 [supervisor.anthropic]
-enabled = false          # live API calls stay impossible until this is true
+enabled = false          # live API usage is prohibited by this deployment
 transport = "simulated"  # "simulated" | "live"
 model = "claude-fable-5-2"
 effort = "high"
@@ -95,7 +95,17 @@ def cmd_init(args) -> None:
 
 
 def cmd_check(args) -> None:
+    from .subscription import require_attestation
+    from .workers.base import WorkerUnavailable
     cfg = load_config(args.config)
+    print("Zero-spend: disable paid credits/overage AND auto-reload for both accounts.")
+    print("Login status and notional token cost do not prove billing mode. No inference probes are made.")
+    for name in ("claude", "codex"):
+        try:
+            require_attestation(cfg.zero_spend, name)
+            print(f"{name}: owner attestation current (not independently verified)")
+        except WorkerUnavailable as exc:
+            print(str(exc))
     workers = build_workers(cfg)
 
     async def go():
@@ -160,6 +170,19 @@ def _print_status(store: StateStore, pid: str, events: int = 15) -> None:
         print("  recent events:")
         for e in store.events(pid)[-events:]:
             print(f"    {e['ts']} {e['kind']:<18} {e['message'][:150]}")
+
+
+def cmd_limits(args) -> None:
+    store = _store(args)
+    print(json.dumps([dict(r) for r in store.provider_limits(_pid(store, args.project))], indent=2))
+
+
+def cmd_supervisor_calls(args) -> None:
+    store = _store(args)
+    pid = _pid(store, args.project)
+    calls = [dict(r) for r in store._exec("SELECT * FROM supervisor_calls WHERE project_id=? ORDER BY updated,call_key", (pid,))]
+    disagreements = [dict(e) for e in store.events(pid, ["plan_disagreement"])]
+    print(json.dumps({"calls": calls, "disagreements": disagreements}, indent=2))
 
 
 def cmd_status(args) -> None:
@@ -330,6 +353,8 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=lambda a: cmd_decide(a, True))
     p = sub.add_parser("deny", help="deny a pending operation"); repo_args(p); p.add_argument("id", type=int)
     p.set_defaults(fn=lambda a: cmd_decide(a, False))
+    p = sub.add_parser("limits", help="show provider limit suspensions; never starts inference"); repo_args(p); p.set_defaults(fn=cmd_limits)
+    p = sub.add_parser("supervisor-calls", help="inspect checkpoints and exact disagreement candidates (contains hidden tests)"); repo_args(p); p.set_defaults(fn=cmd_supervisor_calls)
     p = sub.add_parser("budget", help="show the cost/token ledger"); repo_args(p); p.set_defaults(fn=cmd_budget)
     p = sub.add_parser("reservations", help="list supervisor API spend reservations (incl. uncertain)")
     repo_args(p); p.set_defaults(fn=cmd_reservations)

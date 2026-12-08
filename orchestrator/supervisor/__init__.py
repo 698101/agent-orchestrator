@@ -18,7 +18,7 @@ def build_supervisor(cfg: SupervisorConfig, budget: BudgetManager, scenario: Pla
         if a.transport == "simulated":
             transport = SimulatedTransport(MockSupervisor(cfg, scenario))
         else:
-            transport = LiveAnthropicTransport(a)  # raises SupervisorDisabled unless explicitly enabled
+            raise SupervisorDisabled("live Fable is prohibited in this zero-spend deployment")
         return AnthropicSupervisor(a, budget, transport)
     raise SupervisorError(f"unknown supervisor kind {cfg.kind!r}")
 
