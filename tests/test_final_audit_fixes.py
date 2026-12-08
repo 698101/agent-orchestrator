@@ -108,7 +108,7 @@ def test_async_and_generator_tests_fail_instead_of_passing(backend):
 @pytest.mark.skipif(not _available(), reason="WSL not available")
 def test_codex_outer_boundary_cannot_see_or_signal_outside_processes(tmp_path):
     from .test_codex_isolation import _argv
-    w, wt, a = _argv(tmp_path)
+    w, wt, a = _argv(tmp_path, verify=True)  # real pinned CODEX_HOME inode (the in-namespace guard checks it)
     i = a.index("/home/boss1000/.local/bin/codex")
     sentinel = subprocess.Popen(["wsl.exe", "-d", "Ubuntu", "-u", "boss1000", "-e", "bash", "-c",
                                  "echo $$ > /tmp/orch-sentinel.pid; exec sleep 120"])

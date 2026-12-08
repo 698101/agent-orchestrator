@@ -412,3 +412,34 @@ def test_failed_supervisor_call_is_not_cached_and_retry_needs_human(repo, cfg, s
     run(o.resume(pid))
     assert o.store.get_project(pid)['status'] == 'completed', dict(o.store.get_project(pid))
     assert len(supervisors(o)) == 3  # failed draft + retried draft + challenge
+
+
+@pytest.mark.parametrize('legacy', ['failed', 'complete_not_ok', 'dispatched'])
+def test_upgrade_changing_checkpoint_key_still_needs_retry_approval(repo, cfg, scenario, legacy):
+    """F1-1: a code/config upgrade changes the call key; an unresolved earlier call must still be human-gated."""
+    cfg.approvals.policy['retry_failed_supervisor'] = 'auto'  # forced to ask regardless
+    cfg.approvals.policy['retry_uncertain_supervisor'] = 'auto'
+    count = 0
+    assigned = []
+    def flaky(req):
+        nonlocal count
+        count += 1
+        return FakeAction(ok=False, message='cli crashed') if count == 1 else FakeAction(
+            structured=encode_plan(assigned[0]))
+    o, plan = make(repo, cfg, scenario, planner_action=flaky)
+    assigned.append(plan)
+    pid = run(o.start(plan.objective))
+    assert o.store.get_project(pid)['status'] == 'failed'
+    status = {'failed': 'failed', 'complete_not_ok': 'complete', 'dispatched': 'dispatched'}[legacy]
+    o.store._exec("UPDATE supervisor_calls SET call_key='pre-upgrade-key', status=?", (status,))  # binding changed
+    run(o.resume(pid))
+    assert o.store.get_project(pid)['status'] == 'awaiting_approval'
+    a = o.store.approvals(pid, 'pending')[0]
+    assert a['category'] == ('retry_uncertain_supervisor' if legacy == 'dispatched' else 'retry_failed_supervisor')
+    assert a['key'].startswith('pre-upgrade-key:')  # bound to the earlier call, not the new key
+    assert len(supervisors(o)) == 1
+    o.store.decide_approval(a['id'], True)
+    run(o.resume(pid))
+    assert o.store.get_project(pid)['status'] == 'completed', dict(o.store.get_project(pid))
+    assert o.store._exec("SELECT status FROM supervisor_calls WHERE call_key='pre-upgrade-key'").fetchone()[0] \
+        == 'superseded'

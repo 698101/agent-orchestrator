@@ -81,6 +81,31 @@ class SecurityHalt(Exception):
     pass
 
 
+async def worker_preflight(cfg, name: str, worker) -> None:
+    """Engine preflight for a real subscription worker; shared verbatim with examples/canary_f2.py."""
+    from .workers.claude_code import ClaudeCodeWorker
+    from .workers.codex import CodexWorker
+    if isinstance(worker, (ClaudeCodeWorker, CodexWorker)):
+        require_attestation(cfg.zero_spend, worker.name)
+        if not cfg.sandbox.require_strong_isolation or cfg.sandbox.backend != "wsl-sandbox":
+            raise WorkerUnavailable("real workers require the trusted isolated validation backend")
+        if isinstance(worker, ClaudeCodeWorker):
+            if (worker.cfg.test_runner not in ("sandbox", "none") or
+                set(worker.cfg.review_tools.split(",")) - {"Read", "Glob", "Grep"} or
+                set(worker.cfg.implement_tools.split(",")) - {"Read", "Edit", "Write", "Glob", "Grep", "Bash"}):
+                raise WorkerUnavailable("Claude tools must retain the restricted file/test-runner profile")
+        if isinstance(worker, CodexWorker) and (worker.cfg.runtime != "wsl" or not worker.cfg.wsl.isolate_filesystem):
+            raise WorkerUnavailable("real Codex requires WSL filesystem and process isolation")
+        if isinstance(worker, CodexWorker) and not dedicated_codex_home(worker.cfg.wsl.codex_home):
+            # F3: the interactive ~/.codex (personal sessions, history) must never be mounted into a run.
+            raise WorkerUnavailable("real Codex requires a dedicated CODEX_HOME (workers.codex.wsl.codex_home), "
+                                    "not the interactive ~/.codex")
+        # Check actual auth on EVERY dispatch, including resume (never cache billing identity).
+        ok, _ = await worker.check_available()
+        if not ok:
+            raise WorkerUnavailable(f"{name}: subscription authentication or CLI boundary check failed")
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -210,28 +235,7 @@ class Orchestrator:
         return ApprovalGate(policy, self.store, pid, self.approval_prompt)
 
     async def _worker_preflight(self, name: str) -> None:
-        from .workers.claude_code import ClaudeCodeWorker
-        from .workers.codex import CodexWorker
-        worker = self.workers[name]
-        if isinstance(worker, (ClaudeCodeWorker, CodexWorker)):
-            require_attestation(self.cfg.zero_spend, worker.name)
-            if not self.cfg.sandbox.require_strong_isolation or self.cfg.sandbox.backend != "wsl-sandbox":
-                raise WorkerUnavailable("real workers require the trusted isolated validation backend")
-            if isinstance(worker, ClaudeCodeWorker):
-                if (worker.cfg.test_runner not in ("sandbox", "none") or
-                    set(worker.cfg.review_tools.split(",")) - {"Read", "Glob", "Grep"} or
-                    set(worker.cfg.implement_tools.split(",")) - {"Read", "Edit", "Write", "Glob", "Grep", "Bash"}):
-                    raise WorkerUnavailable("Claude tools must retain the restricted file/test-runner profile")
-            if isinstance(worker, CodexWorker) and (worker.cfg.runtime != "wsl" or not worker.cfg.wsl.isolate_filesystem):
-                raise WorkerUnavailable("real Codex requires WSL filesystem and process isolation")
-            if isinstance(worker, CodexWorker) and not dedicated_codex_home(worker.cfg.wsl.codex_home):
-                # F3: the interactive ~/.codex (personal sessions, history) must never be mounted into a run.
-                raise WorkerUnavailable("real Codex requires a dedicated CODEX_HOME (workers.codex.wsl.codex_home), "
-                                        "not the interactive ~/.codex")
-            # Check actual auth on EVERY dispatch, including resume (never cache billing identity).
-            ok, _ = await worker.check_available()
-            if not ok:
-                raise WorkerUnavailable(f"{name}: subscription authentication or CLI boundary check failed")
+        await worker_preflight(self.cfg, name, self.workers[name])
 
     def _limit(self, pid, worker):
         # Provider output may contain tokens or prompt text. Store a fixed diagnostic only.
@@ -289,6 +293,22 @@ class Orchestrator:
             cached = WorkerResult.model_validate_json(cp["result_json"])
             if cached.ok:
                 return cached
+        # F1-1: supervisor calls are sequential (plan loop only), so any unresolved failed/interrupted row under a
+        # DIFFERENT key (code/config upgrade changed the binding) belongs to this logical call: gate it too.
+        stale = []
+        for r in self.store._exec("SELECT * FROM supervisor_calls WHERE project_id=? AND call_key<>? AND status IN "
+                                  "('failed','dispatched','complete')", (pid, key)).fetchall():
+            if r["status"] == "complete":
+                try:
+                    if WorkerResult.model_validate_json(r["result_json"]).ok:
+                        continue
+                except Exception:  # noqa: BLE001 - unreadable legacy result counts as unresolved
+                    pass
+            kind = "retry_uncertain_supervisor" if r["status"] == "dispatched" else "retry_failed_supervisor"
+            self._human_gate(pid).require(kind, f"{r['call_key']}:{r['ledger_id']}",
+                f"{r['worker']} earlier supervisor call is unresolved under a previous binding (code/config "
+                "changed); retry consumes subscription allowance.")
+            stale.append(r["call_key"])
         if cp and cp["status"] == "blocked":
             raise SecurityHalt("supervisor checkpoint rejected; inspect controls/output before proceeding")
         if cp and (cp["status"] == "failed" or cp["status"] == "complete"):  # "complete"+not ok: legacy rows
@@ -311,6 +331,9 @@ class Orchestrator:
                 self.store.add_ledger(pid, source=f"worker:{worker}:supervise", model=worker,
                     billable=0, simulated=0, note=f"dispatched {op}/{round_no}/{step}; billing unverified")
                 ledger_id = self.store._exec("SELECT last_insert_rowid()").fetchone()[0]
+                for old in stale:  # approved above; never gates again
+                    self.store._exec("UPDATE supervisor_calls SET status='superseded' WHERE project_id=? "
+                                     "AND call_key=?", (pid, old))
                 self.store.save_supervisor_call(pid, key, worker, "dispatched", ledger_id=ledger_id)
             async with self._scratch(head) as path:
                 req = WorkerRequest(task_id=f"supervisor-{op}-{step}", attempt=round_no,

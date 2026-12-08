@@ -193,17 +193,45 @@ def test_malicious_tar_cannot_escape_extraction(tmp_path):
     assert wsl("ls ~/.cache/orch/escape.txt ~/escape.txt 2>/dev/null | wc -l") == "0"
 
 
+SCI_PROBE = r"""
+import os, json, numpy, importlib.util
+out = {"inv": float(numpy.linalg.inv(numpy.eye(2))[0][0]), "etc": sorted(os.listdir("/etc"))}
+out["absent"] = [p for p in ("/etc/passwd", "/etc/shadow", "/etc/wsl.conf", "/etc/resolv.conf", "/etc/hosts")
+                 if not os.path.lexists(p)]
+m = [l.split() for l in open("/proc/self/mountinfo") if l.split()[4] == "/etc/alternatives"]
+out["mount_opts"] = m[-1][5].split(",") if m else None
+out["st_rdonly"] = bool(os.statvfs("/etc/alternatives").f_flag & os.ST_RDONLY)
+bad, dangling = [], 0
+for n in os.listdir("/etc/alternatives"):
+    p = os.path.join("/etc/alternatives", n)
+    if not os.path.islink(p):
+        continue
+    r = os.path.realpath(p)
+    if not os.path.exists(r):
+        dangling += 1
+    elif not r.startswith(("/usr/", "/etc/alternatives/")):
+        bad.append(r)
+out["escapes"], out["dangling"] = bad, dangling
+out["scipy"] = None
+if importlib.util.find_spec("scipy"):
+    import scipy.linalg
+    out["scipy"] = float(scipy.linalg.det(numpy.eye(3)))
+print(json.dumps(out))
+"""
+
+
 def test_scientific_python_loads_but_etc_stays_hidden():
-    """numpy needs /etc/alternatives (libblas/liblapack symlinks); only that directory is exposed, read-only."""
+    """numpy needs /etc/alternatives (libblas/liblapack symlinks); only that directory is exposed, read-only.
+    Read-only is asserted from the MOUNT flags, not from a write failing (permissions could mask a rw mount)."""
     if "ok" != wsl("python3 -I -c 'import numpy' 2>/dev/null && echo ok"):
         pytest.skip("system numpy not installed")
-    r = sandbox_py(
-        "import os, numpy\nprint(float(numpy.linalg.inv(numpy.eye(2))[0][0]))\n"
-        "print(sorted(os.listdir('/etc')))\n"
-        "for p in ('/etc/passwd', '/etc/shadow', '/etc/wsl.conf', '/etc/resolv.conf'):\n"
-        "    print(p, os.path.exists(p))\n"
-        "try:\n    open('/etc/alternatives/x', 'w'); print('WRITABLE')\nexcept OSError:\n    print('ro')\n")
+    r = sandbox_py(SCI_PROBE)
     assert r.exit_code == 0, r.stderr
-    lines = r.stdout.split("\n")
-    assert lines[0] == "1.0" and lines[1] == "['alternatives']"
-    assert all(line.endswith("False") for line in lines[2:6]) and lines[6] == "ro", r.stdout
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["inv"] == 1.0 and out["etc"] == ["alternatives"]
+    assert len(out["absent"]) == 5, out["absent"]
+    assert out["mount_opts"] and "ro" in out["mount_opts"] and out["st_rdonly"], out
+    assert out["escapes"] == [], out["escapes"]  # resolvable links stay inside /usr or the mount itself
+    if "ok" == wsl("python3 -I -c 'import scipy' 2>/dev/null && echo ok"):
+        assert out["scipy"] == 1.0
+

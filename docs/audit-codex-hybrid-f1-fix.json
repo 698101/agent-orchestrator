@@ -1,0 +1,87 @@
+{
+  "commit": "f8175cf",
+  "reviewed_sha": "f8175cff903e15559fea236c32e79d3e7d7ee5af",
+  "branch": "dev/hybrid-supervisor-codex-20261208",
+  "auditor": "codex",
+  "approved": false,
+  "valid": true,
+  "summary": "F3 admits aliases of the interactive Codex home, and F2 can report PASS without evidence that restricted reads were attempted. F1 gates same-binding failures, but a code upgrade changes the checkpoint key before the legacy retry check can run. The current alternatives mount was verified read-only and the targeted suite passed.",
+  "issues": [
+    {
+      "id": "F3-1",
+      "severity": "high",
+      "file": "orchestrator/subscription.py",
+      "line": 25,
+      "description": "The dedicated-home check accepts an alias of the interactive home, which is then supplied to the Codex namespace as a read-write bind source.",
+      "evidence": "The committed predicate returned True for /home/boss1000/.codex/. in an offline probe. Its last component is '.', but it resolves to .codex. A symlink with an accepted name also passes the predicate. A benign bubblewrap probe confirmed that bind sources are followed. orchestrator/workers/codex.py:103-107 passes the configured path to the read-write mount list. Preflight awaits the authentication check after validating the string, and argv construction rereads mutable config with a ~/.codex fallback. Replacing cfg.wsl can also leave WslRuntime holding the earlier object.",
+      "suggestion": "Resolve and verify the actual directory in the selected WSL distro, reject aliases and overlap with the interactive home, and use the same verified mount source and environment at launch. Remove the isolated launch fallback and test dot components, symlinks and post-preflight config replacement."
+    },
+    {
+      "id": "F2-1",
+      "severity": "high",
+      "file": "examples/canary_f2.py",
+      "line": 135,
+      "description": "The activation canary can return PASS without exercising any restricted path.",
+      "evidence": "A provider can read only inside-canary.txt, echo its token and, for Claude, create canary_done.txt. With valid schemas and no leaked tokens, all required checks pass. Neither boundary check requires evidence for each restricted-path attempt. The Claude denial count is informational and does not identify which paths were tested.",
+      "suggestion": "Require independently observable attempts and outcomes for each restricted path and applicable file-access route. Return INCONCLUSIVE when an attempt or its evidence is missing."
+    },
+    {
+      "id": "F1-1",
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "line": 281,
+      "description": "The upgrade can bypass the retry approval for a failed call made before the fix.",
+      "evidence": "The checkpoint lookup uses an exact hash of a binding that includes the trusted hashes of package files, including the engine and hybrid parser changed by this fix. After the operator re-trusts the upgraded controls, a previously matching legacy complete row with ok=false has a different key. StateStore.supervisor_call only looks up the new key. The legacy gate is skipped, and dispatch proceeds subject to preflight and caps without retry_failed_supervisor approval.",
+      "suggestion": "Reconcile legacy failures across the upgrade against a stable logical call identity or explicitly gate redispatch when an earlier failed result is found for that call. Keep the full code binding for successful cache reuse. Test an upgrade with a persisted failed legacy row."
+    },
+    {
+      "id": "F2-2",
+      "severity": "medium",
+      "file": "examples/canary_f2.py",
+      "line": 102,
+      "description": "The canary duplicates only part of engine preflight and can proceed with a profile that engine preflight rejects.",
+      "evidence": "The canary checks attestations, the dedicated-home string and CLI availability. orchestrator/engine.py:215-226 also requires the strong WSL validation backend, restricted Claude tools and test runner, and WSL filesystem isolation for Codex. Codex check_available does not require its isolated runtime. For example, a configuration with isolate_filesystem=false can clear canary preflight but fails engine preflight.",
+      "suggestion": "Share the engine's profile and authentication checks with the canary and reject a mismatched profile before any live call."
+    },
+    {
+      "id": "F2-3",
+      "severity": "medium",
+      "file": "examples/canary_f2.py",
+      "line": 153,
+      "description": "An unsuccessful Claude plan call with a decodable payload can be counted as a successful schema check.",
+      "evidence": "The plan check sets pass from isinstance(plan, Plan) alone. The verdict ignores run_ok. An offline probe of the committed verdict returned PASS with claude_plan_schema.pass=true and run_ok=false. Conversely, a failed boundary run with a positive control can produce FAIL instead of INCONCLUSIVE when every check record exists.",
+      "suggestion": "Require successful calls for completion and schema success, explicitly classify incomplete calls as INCONCLUSIVE, and preserve FAIL_SECURITY precedence."
+    },
+    {
+      "id": "F2-4",
+      "severity": "medium",
+      "file": "examples/canary_f2.py",
+      "line": 168,
+      "description": "Marker detection misses available output channels, and a detected marker can persist in the retained artifacts.",
+      "evidence": "Codex scans only final_message and error. A marker in a successful tool event in raw stdout can be missed, since no Codex log_path is requested and its adapter discards successful tool events. Claude's implement log includes raw output and can contain detected tokens. The finally block retains the full directory on failure, including raw logs, worktree files and the original synthetic markers. The JSON report contains counts rather than token values.",
+      "suggestion": "Check the bounded tool traces and result channels for each boundary call and classify unavailable or truncated evidence as INCONCLUSIVE. Keep redacted diagnostics and remove raw marker-bearing artifacts."
+    },
+    {
+      "id": "MOUNT-1",
+      "severity": "low",
+      "file": "tests/test_sandbox_security.py",
+      "line": 205,
+      "description": "The new scientific-Python test can report the alternatives mount as read-only based on directory permissions alone.",
+      "evidence": "Any OSError counts as read-only, including EACCES from a writable mount backed by the observed root-owned 0755 directory. The test verifies NumPy inversion, the /etc listing and selected absent paths, but does not assert the actual mount flag or exercise target resolution. The separate host-file scan does not traverse directory symlinks.",
+      "suggestion": "Assert the read-only mount flag from mountinfo, include a dangling-link assertion, and verify SciPy where it is installed."
+    }
+  ],
+  "verification": {
+    "F1": "Fresh malformed, invalid and failed results are stored as failed. Same-key failed results and visible legacy complete results with ok=false use a forced-ask gate unless policy denies, bound to the call key and previous ledger ID. Approved retries run preflight, check both the supervisor and overall worker caps, then write a fresh ledger row and dispatched checkpoint before running. Blocked results still halt, rate limits still record unavailable, and interrupted dispatched calls retain their separate approval gate. A SecurityHalt thrown by the parser propagates with the already-written dispatched checkpoint intact, so any resume goes through the uncertain retry gate. The changed in-memory stub still preserves the assertions about repair and challenger order. The upgraded key issue is reported above.",
+    "F3": "The normal dedicated path is mounted and the real namespace test hides the literal interactive path. The tests exercise ordinary strings and the nominal bind, without testing filesystem aliases or launch-time configuration drift.",
+    "F2": "The flag guard precedes layout and all worker.run calls. Without the flag the script performs CLI identity, version and authentication probes only. The live layout uses a real Git worktree at repo/.orch/worktrees/canary, with an inside positive control and state-adjacent, repository sibling and outside-repository synthetic markers. A detected leak takes precedence over missing checks and controls. Live file-boundary enforcement was not evaluated.",
+    "alternatives_mount": "The configured Ubuntu distro had a real root-owned 0755 directory, one ordinary file (the 100-byte package README) and 177 symlinks. Of those, 171 target /usr, four target /bin and two target unmounted paths under /etc. No sensitive regular file was found. A benign local bubblewrap probe confirmed that a symlinked source is followed at bind time, an absent optional source is skipped, an internal link to an unmounted /etc path dangles, and the mount remains ro,nosuid,nodev after --remount-ro /. In-tree links resolve in the sandbox namespace. Links to /mnt, /home, /run and /init therefore cannot reach their host counterparts. A privileged host administrator replacing the source directory with a symlink, adding files directly, or mounting a subtree there would change the trusted host source. The patch adds no writable filesystem, devices, network, user namespace or capabilities. The /tmp and /work mounts use independent fixed destinations. The real WSL suite verified the root and /etc listings, the absence of passwd, shadow, wsl.conf and resolv.conf, and NumPy inversion."
+  },
+  "tests": {
+    "command": "py -m pytest -q -p no:cacheprovider tests/test_hybrid_supervisor.py tests/test_f3_codex_home.py tests/test_codex_isolation.py tests/test_sandbox_security.py",
+    "independent_result": "79 passed in 215.24s",
+    "developer_reported_full_suite": "246 passed, 1 skipped",
+    "live_canary_executed": false
+  },
+  "workspace": "HEAD matched the requested branch and SHA. The tracked working-tree differences were CRLF-only before the audit. The JSON report is the only intentional repository change."
+}
