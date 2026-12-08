@@ -79,7 +79,7 @@ def test_host_and_personal_files_are_unreachable(tmp_path):
         seen = eval(r.stdout.splitlines()[0])
         assert not any(seen.values()), seen
         assert "HITS []" in r.stdout
-        assert eval(r.stdout.splitlines()[2]) == ["bin", "dev", "lib", "lib64", "proc", "sbin", "tmp", "usr", "work"]
+        assert eval(r.stdout.splitlines()[2]) == ["bin", "dev", "etc", "lib", "lib64", "proc", "sbin", "tmp", "usr", "work"]  # /etc: alternatives only
     finally:
         canary.unlink(missing_ok=True)
 
@@ -191,3 +191,19 @@ def test_malicious_tar_cannot_escape_extraction(tmp_path):
     r = run(ex.run([(tar, ".")], ["python3", "-c", "print(1)"], Limits(wall_s=20), toolchain=False))
     assert r.error and "filter" not in (r.error or "").lower() or r.error  # extraction refused
     assert wsl("ls ~/.cache/orch/escape.txt ~/escape.txt 2>/dev/null | wc -l") == "0"
+
+
+def test_scientific_python_loads_but_etc_stays_hidden():
+    """numpy needs /etc/alternatives (libblas/liblapack symlinks); only that directory is exposed, read-only."""
+    if "ok" != wsl("python3 -I -c 'import numpy' 2>/dev/null && echo ok"):
+        pytest.skip("system numpy not installed")
+    r = sandbox_py(
+        "import os, numpy\nprint(float(numpy.linalg.inv(numpy.eye(2))[0][0]))\n"
+        "print(sorted(os.listdir('/etc')))\n"
+        "for p in ('/etc/passwd', '/etc/shadow', '/etc/wsl.conf', '/etc/resolv.conf'):\n"
+        "    print(p, os.path.exists(p))\n"
+        "try:\n    open('/etc/alternatives/x', 'w'); print('WRITABLE')\nexcept OSError:\n    print('ro')\n")
+    assert r.exit_code == 0, r.stderr
+    lines = r.stdout.split("\n")
+    assert lines[0] == "1.0" and lines[1] == "['alternatives']"
+    assert all(line.endswith("False") for line in lines[2:6]) and lines[6] == "ro", r.stdout

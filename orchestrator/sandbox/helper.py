@@ -151,6 +151,8 @@ def bwrap_argv(work: Path, toolchain: Path | None, env: dict[str, str]) -> list[
          "--hostname", "sandbox",
          "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
          "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+         # Debian resolves libblas/liblapack (numpy, scipy) via /etc/alternatives symlinks; read-only, no secrets.
+         "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
          "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
          "--bind", str(work), "/work", "--chdir", "/work", "--clearenv"]
     if toolchain is not None:
