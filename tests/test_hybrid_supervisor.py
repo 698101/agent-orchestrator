@@ -413,33 +413,117 @@ def test_failed_supervisor_call_is_not_cached_and_retry_needs_human(repo, cfg, s
     assert o.store.get_project(pid)['status'] == 'completed', dict(o.store.get_project(pid))
     assert len(supervisors(o)) == 3  # failed draft + retried draft + challenge
 
+def _upgrade(o):
+    """Simulate a code/config upgrade: every stored binding key changes, the logical step identity does not."""
+    o.store._exec("UPDATE supervisor_calls SET call_key='old-'||call_key")
+
+
+def _counting(action_after, fail_times=1, how='crash'):
+    state = {'n': 0}
+    def act(req):
+        state['n'] += 1
+        if state['n'] <= fail_times:
+            return FakeAction(ok=False, message='cli crashed')
+        return action_after(req)
+    return act, state
+
 
 @pytest.mark.parametrize('legacy', ['failed', 'complete_not_ok', 'dispatched'])
 def test_upgrade_changing_checkpoint_key_still_needs_retry_approval(repo, cfg, scenario, legacy):
     """F1-1: a code/config upgrade changes the call key; an unresolved earlier call must still be human-gated."""
     cfg.approvals.policy['retry_failed_supervisor'] = 'auto'  # forced to ask regardless
     cfg.approvals.policy['retry_uncertain_supervisor'] = 'auto'
-    count = 0
     assigned = []
-    def flaky(req):
-        nonlocal count
-        count += 1
-        return FakeAction(ok=False, message='cli crashed') if count == 1 else FakeAction(
-            structured=encode_plan(assigned[0]))
-    o, plan = make(repo, cfg, scenario, planner_action=flaky)
+    planner, _ = _counting(lambda req: FakeAction(structured=encode_plan(assigned[0])))
+    o, plan = make(repo, cfg, scenario, planner_action=planner)
     assigned.append(plan)
     pid = run(o.start(plan.objective))
     assert o.store.get_project(pid)['status'] == 'failed'
     status = {'failed': 'failed', 'complete_not_ok': 'complete', 'dispatched': 'dispatched'}[legacy]
-    o.store._exec("UPDATE supervisor_calls SET call_key='pre-upgrade-key', status=?", (status,))  # binding changed
+    o.store._exec("UPDATE supervisor_calls SET status=?", (status,))
+    _upgrade(o)
     run(o.resume(pid))
     assert o.store.get_project(pid)['status'] == 'awaiting_approval'
     a = o.store.approvals(pid, 'pending')[0]
     assert a['category'] == ('retry_uncertain_supervisor' if legacy == 'dispatched' else 'retry_failed_supervisor')
-    assert a['key'].startswith('pre-upgrade-key:')  # bound to the earlier call, not the new key
+    assert a['key'].startswith('plan/') and '|old-' in a['key']  # bound to the logical step AND the old row
     assert len(supervisors(o)) == 1
     o.store.decide_approval(a['id'], True)
     run(o.resume(pid))
     assert o.store.get_project(pid)['status'] == 'completed', dict(o.store.get_project(pid))
-    assert o.store._exec("SELECT status FROM supervisor_calls WHERE call_key='pre-upgrade-key'").fetchone()[0] \
+    assert o.store._exec("SELECT status FROM supervisor_calls WHERE call_key LIKE 'old-%'").fetchone()[0] \
         == 'superseded'
+
+
+def test_codex_scenario_failed_challenge_is_gated_at_challenge_not_draft(repo, cfg, scenario):
+    """Codex F1-1 reproduction: completed draft + failed challenge, then upgrade. The re-run draft must NOT consume
+    the challenge's approval; the replacement CHALLENGE must be the gated dispatch."""
+    cfg.approvals.policy['retry_failed_supervisor'] = 'auto'
+    challenger, _ = _counting(lambda req: FakeAction(structured=APPROVE))
+    o, plan = make(repo, cfg, scenario, challenger_action=challenger)
+    pid = run(o.start(plan.objective))
+    assert o.store.get_project(pid)['status'] == 'failed' and len(supervisors(o)) == 2  # draft ok, challenge failed
+    _upgrade(o)
+    run(o.resume(pid))
+    assert o.store.get_project(pid)['status'] == 'awaiting_approval'
+    calls = supervisors(o)
+    assert len(calls) == 3  # the re-bound draft ran ungated (its old row is resolved); the challenge did not
+    a = o.store.approvals(pid, 'pending')[0]
+    assert '/challenge-' in a['key'].split('|')[0], a['key']
+    assert o.store._exec("SELECT COUNT(*) FROM supervisor_calls WHERE status='superseded'").fetchone()[0] == 0
+    o.store.decide_approval(a['id'], True)
+    run(o.resume(pid))
+    assert o.store.get_project(pid)['status'] == 'completed', dict(o.store.get_project(pid))
+
+
+def test_denied_challenge_retry_does_not_block_or_reuse(repo, cfg, scenario):
+    """Denial binds to the challenge step only; a repeated failure needs a NEW approval (no reuse)."""
+    cfg.approvals.policy['retry_failed_supervisor'] = 'auto'
+    challenger, st = _counting(lambda req: FakeAction(structured=APPROVE), fail_times=2)
+    o, plan = make(repo, cfg, scenario, challenger_action=challenger)
+    pid = run(o.start(plan.objective))
+    run(o.resume(pid))
+    first = o.store.approvals(pid, 'pending')[0]
+    o.store.decide_approval(first['id'], True)
+    run(o.resume(pid))  # retried challenge fails again
+    assert st['n'] == 2 and o.store.get_project(pid)['status'] == 'failed'
+    run(o.resume(pid))
+    pending = o.store.approvals(pid, 'pending')
+    assert len(pending) == 1 and pending[0]['key'] != first['key']  # new ledger id -> new approval required
+    o.store.decide_approval(pending[0]['id'], False)
+    run(o.resume(pid))
+    assert st['n'] == 2  # denied: the challenge is not re-dispatched
+    assert o.store.get_project(pid)['status'] != 'completed'
+
+
+def test_interrupted_challenge_across_restart_and_upgrade(repo, cfg, scenario):
+    """An interrupted (dispatched) challenge, then restart + upgrade: only the challenge step is gated (uncertain)."""
+    cfg.approvals.policy['retry_uncertain_supervisor'] = 'auto'
+    def crash(req):
+        raise KeyboardInterrupt  # process dies mid-call: the row stays 'dispatched'
+    o, plan = make(repo, cfg, scenario, challenger_action=crash)
+    with pytest.raises(KeyboardInterrupt):
+        run(o.start(plan.objective))
+    pid = o.store._exec("SELECT id FROM projects").fetchone()[0]
+    _upgrade(o)
+    o2, _ = make(repo, cfg, scenario)  # restart: fresh engine over the same state
+    run(o2.resume(pid))
+    a = o2.store.approvals(pid, 'pending')[0]
+    assert a['category'] == 'retry_uncertain_supervisor' and '/challenge-' in a['key'].split('|')[0]
+    o2.store.decide_approval(a['id'], True)
+    run(o2.resume(pid))
+    assert o2.store.get_project(pid)['status'] == 'completed', dict(o2.store.get_project(pid))
+
+
+def test_unattributable_legacy_failure_halts(repo, cfg, scenario):
+    """Pre-migration rows have no logical identity: an unresolved one fails closed instead of being guessed at."""
+    challenger, _ = _counting(lambda req: FakeAction(structured=APPROVE))
+    o, plan = make(repo, cfg, scenario, challenger_action=challenger)
+    pid = run(o.start(plan.objective))
+    _upgrade(o)
+    o.store._exec("UPDATE supervisor_calls SET logical_key=NULL WHERE status='failed'")
+    run(o.resume(pid))
+    halts = o.store.events(pid, ['security_halt'])
+    assert halts and 'legacy supervisor checkpoint' in halts[-1]['message']
+    assert o.store.get_project(pid)['status'] == 'awaiting_approval' and len(supervisors(o)) == 2  # nothing re-run
+    assert not o.store.approvals(pid, 'pending')  # no approval path is offered for an unattributable row

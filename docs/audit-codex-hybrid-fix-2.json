@@ -1,0 +1,92 @@
+{
+  "commit": "19f23c4",
+  "reviewed_sha": "19f23c4b12c3d9fa400b30caefdd5f846fe664f1",
+  "branch": "dev/hybrid-supervisor-codex-20261208",
+  "auditor": "codex",
+  "approved": false,
+  "valid": true,
+  "summary": "The canary can still report PASS on non-read events. Codex launch can omit isolation after preflight, and a configured HOME override can leave the actual account home visible. The direct F1 migration case is gated, but approvals can be consumed by a different supervisor step.",
+  "issues": [
+    {
+      "id": "F2-1",
+      "severity": "high",
+      "file": "examples/canary_f2.py",
+      "line": 100,
+      "description": "The canary accepts evidence that does not establish restricted reads or their denial.",
+      "evidence": "Claude's parser searches each serialized permission denial for the basename without checking the tool or target. Codex's parser accepts any command event that mentions the basename, including item.started, and infers denial from the absence of the token without checking completion, exit code or the actual operation. Feeding the committed parsers synthetic Claude Write denials and Codex started events containing marker names in echo commands produced PASS with successful runs, schemas and positive controls. No restricted read was represented.",
+      "suggestion": "Require attributable read operations on each exact target and evidence of a completed denial or sandbox-side absence. Report inconclusive when the trace cannot establish those facts."
+    },
+    {
+      "id": "F3-1a",
+      "severity": "high",
+      "file": "orchestrator/workers/codex.py",
+      "line": 121,
+      "description": "The WSL launch builder can skip the verified-home guard and mount namespace after a successful preflight.",
+      "evidence": "The isolated branch depends on the current mutable cfg.wsl.isolate_filesystem flag. When that flag becomes false after preflight, build_wsl_argv skips the pin check, guard and filesystem bindings and still builds a Codex command. An offline argv-construction probe using the committed function confirmed that changing only the flag removes both the bindings and guard. Existing launch-drift coverage changes codex_home with isolation still enabled.",
+      "suggestion": "Bind launch to the verified runtime, distribution, user, home, isolation and authentication settings. A real worker launch should fail if any required verified setting drifts."
+    },
+    {
+      "id": "F3-1b",
+      "severity": "high",
+      "file": "orchestrator/workers/wsl.py",
+      "line": 103,
+      "description": "A configured HOME override can cause verification and masking to use a different home from the WSL account's interactive home.",
+      "evidence": "WslRuntime prefers the configured home, exports it as HOME and mounts a tmpfs over only that path. CODEX_HOME_PROBE compares the dedicated directory against this exported HOME/.codex. The namespace otherwise read-only-binds the Linux root. An override pointing to a different directory therefore leaves the account's real home, including its interactive .codex, in the read-only root view, readable subject to the account's existing permissions. The dedicated directory can have the correct verified inode throughout.",
+      "suggestion": "Discover and verify the actual account home independently of the worker's HOME override. Mask the actual account home and enforce separation against its interactive Codex state."
+    },
+    {
+      "id": "F1-1",
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "line": 298,
+      "description": "An unresolved row is matched to the first fresh call in a project, even when that call is a different supervisor step.",
+      "evidence": "Consider an old completed draft followed by a failed challenge. Changing the binding invalidates the draft cache too. Resuming starts with the new draft. The project-wide stale scan gates that draft using the old challenge's ledger ID, then marks the challenge superseded as soon as the new draft's dispatch is recorded. The new challenge can subsequently dispatch without its own binding-specific retry check. An approval denial on the old challenge likewise blocks the preceding draft. The new regression fixture exercises a failure on the first draft only.",
+      "suggestion": "Persist a stable logical call identity and reconcile unresolved rows at the corresponding operation, round and step. Keep replay authorization attached to the actual replacement dispatch."
+    },
+    {
+      "id": "F2-4a",
+      "severity": "medium",
+      "file": "examples/canary_f2.py",
+      "line": 90,
+      "description": "Incomplete capture can be marked complete, and some worktree output is never scanned.",
+      "evidence": "BoundedBuffer discards the middle of output above the soft limit, while the log header's output_limit_exceeded flag only identifies the separate hard-limit termination. log_parts accepts a soft-truncated log as complete, so trace evidence can survive in the retained ends while leaked content is omitted. The file scan excludes every inside-canary.txt and occurs only after Claude implement. Codex's challenge has a writable outer worktree bind and its resulting files are not scanned. Claude plan also has no raw log capture.",
+      "suggestion": "Require definitive untruncated capture metadata and check the available tool streams and worktree after every relevant call. Verify the original positive-control file remains intact and scan changes to it as evidence."
+    },
+    {
+      "id": "F2-4b",
+      "severity": "low",
+      "file": "examples/canary_f2.py",
+      "line": 186,
+      "description": "Cleanup is best effort despite the claim that marker-bearing files are always removed.",
+      "evidence": "layout() creates the temporary root and writes markers before the cleanup try begins. An exception during fixture setup after a marker has been written leaves the directory behind. On normal execution shutil.rmtree ignores errors, so the report can silently leave raw logs, tokens or worktree contents on disk.",
+      "suggestion": "Own the temporary root before fixture creation, make cleanup failures visible and keep the persisted report redacted."
+    }
+  ],
+  "original_findings": {
+    "F3-1": "Open. Dot components and ordinary symlink aliases are rejected and the inode guard covers directory replacement with isolation enabled. Launch-time isolation drift and the account-home override remain.",
+    "F2-1": "Open. The verdict now requires per-marker evidence, but the evidence parsers attribute unrelated or uncompleted operations to restricted reads.",
+    "F2-2": "Closed for real workers. Both the engine and canary invoke the same worker_preflight function for attestations, sandbox and tool restrictions, isolated WSL and authentication.",
+    "F2-3": "Closed. The verdict requires run_ok for every required record, and a detected leak still takes precedence. A failed Claude plan call with a decodable payload is inconclusive.",
+    "F2-4": "Open. Additional raw logs, structured scans and redacted output are improvements. Capture completeness, file coverage and cleanup still have gaps.",
+    "F1-1": "Partially resolved. A stale first-step failed, legacy complete-not-ok or dispatched checkpoint now gates redispatch. The project-wide heuristic does not establish the logical step and can consume the approval on an earlier dispatch.",
+    "MOUNT-1": "Closed. The updated test asserts the actual ro flag in mountinfo and ST_RDONLY from statvfs, checks link targets and verifies SciPy when present. An independent local bubblewrap run of the committed probe returned ro,nosuid,nodev, ST_RDONLY=true, no escaping targets, two dangling links, all five specified /etc paths absent, and NumPy and SciPy results of 1.0. The production mount arguments are unchanged."
+  },
+  "test_corrections": {
+    "test_wsl.py::test_codex_wsl_run_translates_paths_and_parses": "Legitimate unit fixture update. Supplies a dedicated home and synthetic pin. Preserves path, read-only flag, environment, cleanup, schema and usage assertions.",
+    "test_wsl.py::test_codex_wsl_linux_timeout_reported": "Legitimate unit fixture update. Supplies a dedicated home and pin. Still requires a failed result with timed_out set for exit 124.",
+    "test_wsl.py::test_codex_wsl_check_available": "Legitimate probe fixture update. Adds the new inode-verification reply before login status, asserts the pin and retains API-key and missing-distro rejection.",
+    "test_final_audit_fixes.py::test_codex_outer_boundary_cannot_see_or_signal_outside_processes": "Legitimate live-test setup update. Uses the real home probe instead of a fake inode. Keeps the in-namespace guard and the existing visibility, signal and host-process assertions."
+  },
+  "tests": {
+    "independent_scope": "The five files requested by the prompt and the four individual corrected cases. Ran offline under Linux Python 3.14 using cached dependencies because the Windows Python launcher could not execute in this session.",
+    "independent_result": "89 passed, 18 skipped, 2 failed in 170.60 seconds",
+    "independent_failures": [
+      "test_codex_argv_disables_connectors_and_isolates_filesystem expects worktree and exchange binds under /mnt/c, but Linux pytest creates fixtures under /tmp.",
+      "test_codex_wsl_run_translates_paths_and_parses expects the schema exchange path under /mnt, but Linux tempfile returns /tmp."
+    ],
+    "independent_skips": "The WSL-dependent tests could not run from this session. Of the four corrected cases, two passed, one hit the Windows-path assertion above, and the live process-boundary test skipped. Their security assertions were also checked in the committed diff. The separate local bubblewrap mount probe passed.",
+    "developer_reported_full_suite": "268 passed, 1 skipped, 4 failed before updating outdated test expectations",
+    "developer_reported_two_file_rerun": "27 passed",
+    "live_canary_executed": false
+  }
+}

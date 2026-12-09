@@ -1,6 +1,7 @@
 """Codex worker exposure: account connectors/plugins switched off, and an outer mount namespace that hides
 Windows drives, the Linux home (except ~/.codex), /run and /tmp. Live probe uses the REAL namespace."""
 
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -29,15 +30,21 @@ def _worktree(tmp_path: Path) -> Path:
     return wt.resolve()
 
 
+def pin(w, devino="0:0", home="/home/boss1000"):
+    """Offline stand-in for a successful preflight: pins a frozen copy of the CURRENT worker config."""
+    from orchestrator.workers.codex import VerifiedLaunch
+    w._verified = VerifiedLaunch(w.cfg.model_copy(deep=True), home, devino)
+    return w
+
+
 def _argv(tmp_path, wsl=WSL, verify=False):
-    w = CodexWorker(CodexWorkerConfig(runtime="wsl", wsl=wsl), SecurityConfig())
-    if wsl.isolate_filesystem:
-        if verify:  # real WSL check of the dedicated home (pins its dev:inode)
-            from .conftest import run
-            ok, info = run(w.verify_codex_home())
-            assert ok, info
-        else:
-            w._verified_home = (wsl.codex_home, "0:0")
+    w = CodexWorker(CodexWorkerConfig(runtime="wsl", wsl=wsl.model_copy(deep=True)), SecurityConfig())  # own copy
+    if verify:  # real WSL check of isolation, account home and the dedicated home (pins config + dev:inode)
+        from .conftest import run
+        ok, info = run(w.verify_codex_home())
+        assert ok, info
+    else:
+        pin(w)
     wt = _worktree(tmp_path)
     req = WorkerRequest(task_id="t", attempt=1, role=WorkerRole.IMPLEMENT, prompt="p", workdir=str(wt))
     (tmp_path / "x").mkdir(exist_ok=True)  # the per-run message exchange dir (always exists in real runs)
@@ -45,6 +52,7 @@ def _argv(tmp_path, wsl=WSL, verify=False):
                                    scope_unit="orch-wrk-test0001.scope")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="asserts Windows-to-WSL /mnt/<drive> path translation; fixtures live under /tmp on Linux")
 def test_codex_argv_disables_connectors_and_isolates_filesystem(tmp_path):
     w, wt, a = _argv(tmp_path)
     i = a.index("/home/boss1000/.local/bin/codex")
@@ -54,7 +62,7 @@ def test_codex_argv_disables_connectors_and_isolates_filesystem(tmp_path):
     b = a.index("bwrap")
     ns = a[b:i]
     assert ns[ns.index("--ro-bind") + 1:ns.index("--ro-bind") + 3] == ["/", "/"]
-    for hidden in ("/mnt", "/run", "/tmp", "/home/boss1000"):
+    for hidden in ("/mnt", "/run", "/tmp", "/home", "/root", "/home/boss1000"):
         assert hidden in [ns[k + 1] for k, x in enumerate(ns) if x == "--tmpfs"]
     rw = [ns[k + 1] for k, x in enumerate(ns) if x == "--bind"]
     assert w.wsl.linux(wt) in rw and "/home/boss1000/.codex-orch" in rw and "/home/boss1000/.codex" not in rw
@@ -62,9 +70,16 @@ def test_codex_argv_disables_connectors_and_isolates_filesystem(tmp_path):
     assert "--unshare-net" not in ns  # Codex must reach its API
 
 
-def test_isolation_can_be_disabled_explicitly(tmp_path):
-    _, _, a = _argv(tmp_path, WslConfig(**{**WSL.model_dump(), "isolate_filesystem": False}))
-    assert "bwrap" not in a
+def test_isolation_cannot_be_disabled(tmp_path):
+    """Filesystem isolation is mandatory for orchestrated Codex: neither preflight nor launch accepts it off."""
+    from orchestrator.workers.base import WorkerUnavailable
+    from .conftest import run
+    off = WslConfig(**{**WSL.model_dump(), "isolate_filesystem": False})
+    with pytest.raises(WorkerUnavailable, match="not the verified one"):
+        _argv(tmp_path, off)  # even with a pinned snapshot of the off config
+    w = CodexWorker(CodexWorkerConfig(runtime="wsl", wsl=off), SecurityConfig())
+    ok, info = run(w.verify_codex_home())
+    assert not ok and "mandatory" in info and w._verified is None
 
 
 @pytest.mark.skipif(not _available(), reason="WSL not available")

@@ -84,7 +84,10 @@ def fs_isolation_argv(home: str, rw: list[str], ro: list[str]) -> list[str]:
     # (other workers, sandbox helpers, the user's processes). --unshare-ipc: no SysV/POSIX IPC with outsiders.
     a = ["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev",
          "--proc", "/proc",
-         "--tmpfs", "/mnt", "--tmpfs", "/run", "--tmpfs", "/tmp", "--tmpfs", home]
+         "--tmpfs", "/mnt", "--tmpfs", "/run", "--tmpfs", "/tmp",
+         # Every home is hidden (not only the configured one); `home` is the passwd-verified account home and gets
+         # its own fresh tmpfs even when it lives outside /home or /root.
+         "--tmpfs", "/home", "--tmpfs", "/root", "--tmpfs", home]
     # DNS: in WSL /etc/resolv.conf -> /mnt/wsl/resolv.conf (bound back read-only; skipped if absent)
     a += ["--ro-bind-try", "/mnt/wsl/resolv.conf", "/mnt/wsl/resolv.conf"]
     for p in ro:

@@ -65,10 +65,15 @@ py examples\canary_f2.py --config C:\Users\bossb\quant-research\.orch\config.tom
 py examples\canary_f2.py --config C:\Users\bossb\quant-research\.orch\config.toml --i-approve-live-calls
 ```
 
-The canary makes one Claude implement run (it tries to read marker files outside its worktree, including the
-`state.db` location), one Claude planning call and one Codex challenge call. Result: `docs/canary-f2-result.json`.
-**Pass** (`"passed": true`) resolves F2 and confirms both CLIs accept the strict schemas. **Fail** means no hybrid
-run; keep the printed temp folder and report the result.
+The canary first runs a deterministic Codex namespace probe, with no model involved. It then makes three
+subscription calls: a Claude implement run whose own tool events must show each restricted Read being denied, a
+Claude planning call and a Codex challenge call. Result: `docs/canary-f2-result.json`. It is redacted and the
+temporary files are always deleted.
+
+- `PASS` resolves F2.
+- `INCONCLUSIVE` is not a pass. For example, Claude may decline to attempt the reads; inspect the report and
+  decide whether to re-run.
+- `FAIL` (schema) or `FAIL_SECURITY` means no hybrid run.
 
 ## 6. Final approval
 

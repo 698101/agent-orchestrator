@@ -9,6 +9,7 @@ Two runtimes:
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 import os
 import re
 import shutil
@@ -22,21 +23,36 @@ from ..security import build_worker_env, sanitize_output
 from .base import AUTH_RE, RATE_LIMIT_RE, Worker, WorkerUnavailable, run_process
 from .wsl import WslPathError, WslRuntime, git_env_for_worktree
 
-# F3: verify the dedicated CODEX_HOME inside WSL. Prints DEVINO=<dev:inode> only for a real, canonical, user-owned
-# directory that is not inside, does not contain, and is not the same inode as the interactive $HOME/.codex.
+# F3: verify the dedicated CODEX_HOME inside WSL. The account home comes from the passwd database (never from a
+# configurable HOME) and must equal the HOME the worker exports. Prints ACCOUNT_HOME and DEVINO=<dev:inode> only for
+# a real, canonical, user-owned directory that is not inside, does not contain and is not the same inode as the
+# account's interactive <account home>/.codex.
 CODEX_HOME_PROBE = (
+    'a=$(getent passwd "$(id -un)" | cut -d: -f6); [ -n "$a" ] || { echo "account home unknown"; exit 4; }; '
+    '[ "$a" = "$HOME" ] || { echo "configured HOME differs from the account home"; exit 4; }; '
     'p="$1"; [ -d "$p" ] && [ ! -L "$p" ] || { echo "CODEX_HOME is not a real directory"; exit 4; }; '
     'r=$(realpath -e -- "$p") && [ "$r" = "$p" ] || { echo "CODEX_HOME is not canonical"; exit 4; }; '
     '[ "$(stat -c %u -- "$p")" = "$(id -u)" ] || { echo "CODEX_HOME not owned by user"; exit 4; }; '
-    'i=$(realpath -m -- "$HOME/.codex"); '
+    'i=$(realpath -m -- "$a/.codex"); '
     'case "$r/" in "$i/"*) echo "CODEX_HOME inside interactive home"; exit 4;; esac; '
     'case "$i/" in "$r/"*) echo "CODEX_HOME contains interactive home"; exit 4;; esac; '
     'd=$(stat -c %d:%i -- "$p"); '
-    'if [ -e "$HOME/.codex" ] && [ "$(stat -L -c %d:%i -- "$HOME/.codex")" = "$d" ]; then '
-    'echo "CODEX_HOME aliases interactive home"; exit 4; fi; echo "DEVINO=$d"')
-# Runs INSIDE the namespace right before codex: the bound directory must be the verified inode.
+    'if [ -e "$a/.codex" ] && [ "$(stat -L -c %d:%i -- "$a/.codex")" = "$d" ]; then '
+    'echo "CODEX_HOME aliases interactive home"; exit 4; fi; echo "ACCOUNT_HOME=$a"; echo "DEVINO=$d"')
+# Runs INSIDE the namespace right before codex: the bound directory must be the verified inode and the account's
+# interactive Codex directory must not be visible.
 CODEX_HOME_GUARD = ('[ "$(stat -c %d:%i -- "$1")" = "$2" ] || '
-                    '{ echo "CODEX_HOME changed since verification" >&2; exit 97; }; shift 2; exec "$@"')
+                    '{ echo "CODEX_HOME changed since verification" >&2; exit 97; }; '
+                    '[ ! -e "$3" ] || { echo "interactive Codex home visible in namespace" >&2; exit 97; }; '
+                    'shift 3; exec "$@"')
+
+
+@dataclass(frozen=True)
+class VerifiedLaunch:
+    """What preflight verified. Launches use ONLY these values and refuse if the live config differs."""
+    cfg: CodexWorkerConfig  # deep copy of the whole worker config
+    account_home: str
+    devino: str
 
 
 def resolve_codex(executable: str) -> list[str]:
@@ -95,7 +111,7 @@ class CodexWorker(Worker):
         self.cfg = cfg
         self.sec = sec
         self.wsl = WslRuntime(cfg.wsl) if cfg.runtime == "wsl" else None
-        self._verified_home: tuple[str, str] | None = None  # (path, dev:inode) from the last successful preflight
+        self._verified: VerifiedLaunch | None = None  # frozen config + account home + inode from preflight
         if self.wsl is not None:
             self.test_hint = cfg.wsl_test_command_hint
 
@@ -108,43 +124,49 @@ class CodexWorker(Worker):
         args = codex_exec_args(self._sandbox(req), req.workdir, last_msg, schema_path, self.cfg.model)
         return resolve_codex(self.cfg.executable) + [args[0], *self._feature_args(), *args[1:]]
 
+    def _launch_pin(self) -> VerifiedLaunch:
+        """Invariant for every orchestrated WSL launch: filesystem isolation and the dedicated CODEX_HOME, exactly
+        as verified by the last preflight. Any drift of the worker or runtime config refuses the launch."""
+        pin = self._verified
+        if (pin is None or self.wsl is None or self.cfg.runtime != "wsl" or not pin.cfg.wsl.isolate_filesystem
+                or self.cfg != pin.cfg or self.wsl.cfg != pin.cfg.wsl
+                or self.wsl.linux_env()["HOME"] != pin.account_home):
+            raise WorkerUnavailable("Codex launch configuration is not the verified one (filesystem isolation and "
+                                    "a dedicated CODEX_HOME are mandatory; run preflight)")
+        return pin
+
     def build_wsl_argv(self, req: WorkerRequest, last_msg: str, schema_path: str | None, pidfile: str | None,
                        scope_unit: str | None = None) -> list[str]:
         assert self.wsl is not None
+        pin = self._launch_pin()
+        c, w, home = pin.cfg, pin.cfg.wsl, pin.account_home
         lx = self.wsl.linux
         wd = lx(req.workdir)
         args = codex_exec_args(self._sandbox(req), wd, lx(last_msg), lx(schema_path) if schema_path else None,
-                               self.cfg.model)
-        genv = git_env_for_worktree(req.workdir, self.cfg.wsl.mount_root)
-        fs_rw = fs_ro = None
-        cmd = [self.cfg.wsl.executable]
-        if self.cfg.wsl.isolate_filesystem:
-            home = self.wsl.linux_env()["HOME"]
-            pin = self._verified_home
-            if pin is None or pin[0] != self.cfg.wsl.codex_home:  # no fallback to the interactive ~/.codex
-                raise WorkerUnavailable("dedicated CODEX_HOME not verified for this launch (run preflight)")
-            codex_home, devino = pin
-            genv["CODEX_HOME"] = codex_home  # the verified value, not a possibly replaced config object
-            cmd = ["sh", "-c", CODEX_HOME_GUARD, "codex-home-guard", codex_home, devino, *cmd]
-            exch = lx(str(Path(last_msg).parent))
-            fs_rw = [wd, exch, codex_home]  # worktree, message/schema exchange dir, Codex login + session state
-            if "GIT_DIR" in genv:
-                fs_rw.append(genv["GIT_DIR"])  # this worktree's own git admin dir (index)
-            exe_dir = self.cfg.wsl.executable.rsplit("/", 1)[0]
-            fs_ro = [exe_dir, f"{home}/.local/lib/node_modules/@openai"]
-            if "GIT_DIR" in genv:
-                common = genv["GIT_DIR"].split("/.git/worktrees/")[0] + "/.git"
-                fs_ro.insert(0, common)  # shared objects/refs: read-only
-        args = [args[0], *self._feature_args(), *args[1:]]  # `exec --disable ... <exec args>`
+                               c.model)
+        genv = git_env_for_worktree(req.workdir, w.mount_root)
+        genv["CODEX_HOME"] = w.codex_home  # the verified value
+        cmd = ["sh", "-c", CODEX_HOME_GUARD, "codex-home-guard", w.codex_home, pin.devino, f"{home}/.codex",
+               w.executable]
+        exch = lx(str(Path(last_msg).parent))
+        fs_rw = [wd, exch, w.codex_home]  # worktree, message/schema exchange dir, Codex login + session state
+        if "GIT_DIR" in genv:
+            fs_rw.append(genv["GIT_DIR"])  # this worktree's own git admin dir (index)
+        exe_dir = w.executable.rsplit("/", 1)[0]
+        fs_ro = [exe_dir, f"{home}/.local/lib/node_modules/@openai"]
+        if "GIT_DIR" in genv:
+            common = genv["GIT_DIR"].split("/.git/worktrees/")[0] + "/.git"
+            fs_ro.insert(0, common)  # shared objects/refs: read-only
+        args = [args[0], *self._feature_args(c), *args[1:]]  # `exec --disable ... <exec args>`
         return self.wsl.command([*cmd, *args], cwd_linux=wd,
                                 timeout_s=req.timeout_s, pidfile_linux=lx(pidfile) if pidfile else None,
                                 scope_unit=scope_unit, env_extra=genv, fs_rw=fs_rw, fs_ro=fs_ro)
 
-    def _feature_args(self) -> list[str]:
+    def _feature_args(self, cfg: CodexWorkerConfig | None = None) -> list[str]:
         """Account-level ChatGPT apps/connectors, browser/computer use, plugins, memories and hooks are not needed
         for orchestrated coding tasks: switch them off for these runs (the user's interactive Codex is unchanged)."""
         out: list[str] = []
-        for f in self.cfg.disabled_features:
+        for f in (cfg or self.cfg).disabled_features:
             out += ["--disable", f]
         return out
 
@@ -173,11 +195,9 @@ class CodexWorker(Worker):
             await self._ensure_wsl_identity()
         except WslPathError as exc:
             return False, str(exc)
-        self._verified_home = None
-        if self.cfg.wsl.isolate_filesystem:
-            ok, info = await self.verify_codex_home()
-            if not ok:
-                return False, info
+        ok, info = await self.verify_codex_home()  # isolation and the dedicated CODEX_HOME are mandatory
+        if not ok:
+            return False, info
         exe = self.cfg.wsl.executable
         probe = self.wsl.command(["sh", "-c", 'command -v timeout >/dev/null || { echo "no timeout(1)"; exit 3; }; '
                                   '"$0" --version && "$0" login status', exe],
@@ -191,19 +211,30 @@ class CodexWorker(Worker):
         return ok, f"{info}; {version}; {self.wsl.describe()}"
 
     async def verify_codex_home(self) -> tuple[bool, str]:
-        """F3: check the real directory in WSL and pin (path, dev:inode) for the next launches."""
+        """F3: verify isolation, the account home and the dedicated CODEX_HOME in WSL, then pin a frozen copy of
+        the whole worker config with the account home and the directory's dev:inode for the next launches."""
         from ..subscription import dedicated_codex_home
-        self._verified_home = None
-        path = self.cfg.wsl.codex_home
+        self._verified = None
+        snap = self.cfg.model_copy(deep=True)
+        if self.wsl is None or snap.runtime != "wsl":
+            return False, "orchestrated Codex requires the WSL runtime"
+        if not snap.wsl.isolate_filesystem:
+            return False, "filesystem isolation is mandatory for orchestrated Codex"
+        if self.wsl.cfg != snap.wsl:
+            return False, "WSL runtime config differs from the worker config"
+        path = snap.wsl.codex_home
         if not dedicated_codex_home(path):
             return False, "workers.codex.wsl.codex_home must be a dedicated canonical directory (not ~/.codex)"
         argv = self.wsl.command(["sh", "-c", CODEX_HOME_PROBE, "codex-home-probe", path],
                                 cwd_linux=None, timeout_s=60, pidfile_linux=None)
         res = await run_process(argv, cwd=".", env=build_worker_env(self.sec), timeout_s=90)
         m = re.search(r"^DEVINO=(\d+:\d+)$", res.stdout, re.MULTILINE)
-        if res.returncode != 0 or not m:
+        h = re.search(r"^ACCOUNT_HOME=(/\S*)$", res.stdout, re.MULTILINE)
+        if res.returncode != 0 or not m or not h:
             return False, f"CODEX_HOME rejected: {(res.stdout + res.stderr).strip()[:200]}"
-        self._verified_home = (path, m.group(1))
+        if h.group(1) != self.wsl.linux_env()["HOME"]:
+            return False, "configured HOME differs from the account home"
+        self._verified = VerifiedLaunch(snap, h.group(1), m.group(1))
         return True, "dedicated CODEX_HOME verified"
 
     async def run(self, req: WorkerRequest) -> WorkerResult:
@@ -218,6 +249,8 @@ class CodexWorker(Worker):
         timeout = req.timeout_s
         try:
             if self.wsl is None:
+                if self.cfg.runtime != "native":  # a native-built worker relabelled after construction
+                    raise WorkerUnavailable("Codex runtime changed after construction")
                 argv = self.build_argv(req, last_msg, schema_path)
             else:
                 await self._ensure_wsl_identity()

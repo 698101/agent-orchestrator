@@ -154,6 +154,9 @@ class StateStore:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(attempts)")}
         if "review_checkpoint" not in cols:  # migration for existing state databases
             self.conn.execute("ALTER TABLE attempts ADD COLUMN review_checkpoint TEXT")
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(supervisor_calls)")}
+        if "logical_key" not in cols:  # stable supervisor step identity (op/round/step); NULL for legacy rows
+            self.conn.execute("ALTER TABLE supervisor_calls ADD COLUMN logical_key TEXT")
 
     def close(self) -> None:
         self.conn.close()
@@ -165,9 +168,11 @@ class StateStore:
         return self._exec("SELECT * FROM supervisor_calls WHERE project_id=? AND call_key=?", (pid, key)).fetchone()
 
     def save_supervisor_call(self, pid: str, key: str, worker: str, status: str,
-                             result: dict | None = None, ledger_id: int | None = None):
-        self._exec("INSERT OR REPLACE INTO supervisor_calls VALUES (?,?,?,?,?,?,?)",
-                   (pid, key, worker, status, json.dumps(result) if result is not None else None, ledger_id, utcnow()))
+                             result: dict | None = None, ledger_id: int | None = None, *, logical_key: str):
+        self._exec("INSERT OR REPLACE INTO supervisor_calls (project_id, call_key, worker, status, result_json, "
+                   "ledger_id, updated, logical_key) VALUES (?,?,?,?,?,?,?,?)",
+                   (pid, key, worker, status, json.dumps(result) if result is not None else None, ledger_id, utcnow(),
+                    logical_key))
 
     def provider_limit(self, pid: str, worker: str, reason: str):
         self._exec("INSERT OR REPLACE INTO provider_limits VALUES (?,?,?,?)", (pid, worker, utcnow(), reason))

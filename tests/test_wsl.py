@@ -1,6 +1,7 @@
 """WSL runtime tests (subprocess layer stubbed; no WSL needed)."""
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -13,10 +14,11 @@ from orchestrator.workers.base import ProcResult
 from orchestrator.workers.wsl import WslPathError, WslRuntime, git_env_for_worktree, to_linux_path
 
 from .conftest import run
+from .test_codex_isolation import pin
 
 WSL = WslConfig(distro="Ubuntu", user="boss1000", executable="/home/boss1000/.local/bin/codex")
 HOMED = WslConfig(**{**WSL.model_dump(), "codex_home": "/home/boss1000/.codex-orch"})  # F3 dedicated home
-DEVINO = ProcResult(0, "DEVINO=2080:4242\n", "", 0.1, False)  # stubbed in-WSL CODEX_HOME verification
+DEVINO = ProcResult(0, "ACCOUNT_HOME=/home/boss1000\nDEVINO=2080:4242\n", "", 0.1, False)  # stubbed in-WSL CODEX_HOME verification
 
 
 def test_path_translation():
@@ -85,11 +87,12 @@ def stub(monkeypatch):
     return install
 
 
+@pytest.mark.skipif(os.name != "nt", reason="asserts Windows-to-WSL /mnt/<drive> path translation; fixtures live under /tmp on Linux")
 def test_codex_wsl_run_translates_paths_and_parses(tmp_path, stub, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-never")
     cfg = CodexWorkerConfig(runtime="wsl", wsl=HOMED)
     w = codex.CodexWorker(cfg, SecurityConfig())
-    w._verified_home = (HOMED.codex_home, "2080:4242")  # as pinned by preflight
+    pin(w, "2080:4242")  # as pinned by preflight
     assert w.test_hint and "python3" in w.test_hint
 
     def respond(argv):
@@ -116,7 +119,7 @@ def test_codex_wsl_run_translates_paths_and_parses(tmp_path, stub, monkeypatch):
 def test_codex_wsl_linux_timeout_reported(tmp_path, stub):
     stub([ProcResult(124, "", "", 1.0, False)])
     w = codex.CodexWorker(CodexWorkerConfig(runtime="wsl", wsl=HOMED), SecurityConfig())
-    w._verified_home = (HOMED.codex_home, "2080:4242")
+    pin(w, "2080:4242")
     res = run(w.run(WorkerRequest(task_id="t", attempt=1, role=WorkerRole.IMPLEMENT, prompt="p",
                                   workdir=str(tmp_path.resolve()))))
     assert not res.ok and res.timed_out
@@ -128,7 +131,7 @@ def test_codex_wsl_check_available(stub, monkeypatch):
     lst = ProcResult(0, "Ubuntu-22.04\x00\nUbuntu\x00\n", "", 0.1, False)
     stub([lst, DEVINO, ProcResult(0, "codex-cli 0.153.4\nLogged in using ChatGPT\n", "", 0.5, False)])
     ok, info = run(w.check_available())
-    assert ok and "0.153.4" in info and w._verified_home == (HOMED.codex_home, "2080:4242")
+    assert ok and "0.153.4" in info and (w._verified.devino, w._verified.account_home) == ("2080:4242", "/home/boss1000")
     stub([lst, DEVINO, ProcResult(0, "codex-cli 0.153.4\nLogged in using an API key\n", "", 0.5, False)])
     assert run(w.check_available())[0] is False
     stub([ProcResult(0, "Debian\n", "", 0.1, False)])

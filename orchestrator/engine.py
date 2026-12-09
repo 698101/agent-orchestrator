@@ -94,7 +94,8 @@ async def worker_preflight(cfg, name: str, worker) -> None:
                 set(worker.cfg.review_tools.split(",")) - {"Read", "Glob", "Grep"} or
                 set(worker.cfg.implement_tools.split(",")) - {"Read", "Edit", "Write", "Glob", "Grep", "Bash"}):
                 raise WorkerUnavailable("Claude tools must retain the restricted file/test-runner profile")
-        if isinstance(worker, CodexWorker) and (worker.cfg.runtime != "wsl" or not worker.cfg.wsl.isolate_filesystem):
+        if isinstance(worker, CodexWorker) and (worker.cfg.runtime != "wsl" or worker.wsl is None
+                                                or not worker.cfg.wsl.isolate_filesystem):
             raise WorkerUnavailable("real Codex requires WSL filesystem and process isolation")
         if isinstance(worker, CodexWorker) and not dedicated_codex_home(worker.cfg.wsl.codex_home):
             # F3: the interactive ~/.codex (personal sessions, history) must never be mounted into a run.
@@ -288,14 +289,17 @@ class Orchestrator:
                             for p, h in self.integrity.baseline.items()
                             if PACKAGE_DIR in Path(p).parents}}
         key = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        logical = f"{op}/{round_no}/{step}"  # stable identity of this supervisor step across code/config upgrades
         cp = self.store.supervisor_call(pid, key)
         if cp and cp["status"] == "complete":
             cached = WorkerResult.model_validate_json(cp["result_json"])
             if cached.ok:
                 return cached
-        # F1-1: supervisor calls are sequential (plan loop only), so any unresolved failed/interrupted row under a
-        # DIFFERENT key (code/config upgrade changed the binding) belongs to this logical call: gate it too.
-        stale = []
+        if cp and cp["status"] == "blocked":
+            raise SecurityHalt("supervisor checkpoint rejected; inspect controls/output before proceeding")
+        # Recovery gates. Every approval is bound to (logical step, exact checkpoint row, its ledger id): it cannot be
+        # reused by a later failure (new ledger id) or consumed by another step (different logical identity).
+        unresolved = [cp] if cp and cp["status"] in ("failed", "complete", "dispatched") else []
         for r in self.store._exec("SELECT * FROM supervisor_calls WHERE project_id=? AND call_key<>? AND status IN "
                                   "('failed','dispatched','complete')", (pid, key)).fetchall():
             if r["status"] == "complete":
@@ -304,21 +308,24 @@ class Orchestrator:
                         continue
                 except Exception:  # noqa: BLE001 - unreadable legacy result counts as unresolved
                     pass
-            kind = "retry_uncertain_supervisor" if r["status"] == "dispatched" else "retry_failed_supervisor"
-            self._human_gate(pid).require(kind, f"{r['call_key']}:{r['ledger_id']}",
-                f"{r['worker']} earlier supervisor call is unresolved under a previous binding (code/config "
-                "changed); retry consumes subscription allowance.")
-            stale.append(r["call_key"])
-        if cp and cp["status"] == "blocked":
-            raise SecurityHalt("supervisor checkpoint rejected; inspect controls/output before proceeding")
-        if cp and (cp["status"] == "failed" or cp["status"] == "complete"):  # "complete"+not ok: legacy rows
-            self._human_gate(pid).require("retry_failed_supervisor", f"{key}:{cp['ledger_id']}",
-                f"{worker} {op}/{step} failed or returned unusable output (see `orch supervisor-calls`); "
-                "retry consumes subscription allowance.")
-        if cp and cp["status"] == "dispatched":
-            self._human_gate(pid).require("retry_uncertain_supervisor", f"{key}:{cp['ledger_id']}",
-                f"{worker} {op}/{step} outcome unknown; retry consumes subscription allowance. "
-                "Completed checkpoints are retained. Approve only after inspecting the interrupted call.")
+            if r["logical_key"] is None:
+                raise SecurityHalt("unresolved legacy supervisor checkpoint without a logical identity; inspect "
+                                   "`orch supervisor-calls` and resolve it manually before resuming")
+            if r["logical_key"] == logical:  # same step under a previous binding (code/config upgrade)
+                unresolved.append(r)
+        stale = []
+        for r in unresolved:
+            uncertain = r["status"] == "dispatched"
+            self._human_gate(pid).require(
+                "retry_uncertain_supervisor" if uncertain else "retry_failed_supervisor",
+                f"{logical}|{r['call_key']}|{r['ledger_id']}",
+                f"{worker} {logical}: " + ("outcome unknown (interrupted); approve only after inspecting it. "
+                                           if uncertain else "failed or returned unusable output (see "
+                                           "`orch supervisor-calls`). ") +
+                ("Recorded under a previous code/config binding. " if r["call_key"] != key else "") +
+                "Retry consumes subscription allowance.")
+            if r["call_key"] != key:
+                stale.append(r["call_key"])
         await self._worker_preflight(worker)
         calls = self.store._exec("SELECT COUNT(*) FROM ledger WHERE project_id=? AND source LIKE 'worker:%:supervise'",
                                  (pid,)).fetchone()[0]
@@ -334,7 +341,8 @@ class Orchestrator:
                 for old in stale:  # approved above; never gates again
                     self.store._exec("UPDATE supervisor_calls SET status='superseded' WHERE project_id=? "
                                      "AND call_key=?", (pid, old))
-                self.store.save_supervisor_call(pid, key, worker, "dispatched", ledger_id=ledger_id)
+                self.store.save_supervisor_call(pid, key, worker, "dispatched", ledger_id=ledger_id,
+                                                logical_key=logical)
             async with self._scratch(head) as path:
                 req = WorkerRequest(task_id=f"supervisor-{op}-{step}", attempt=round_no,
                     role=WorkerRole.SUPERVISE, read_only=True, prompt=prompt, workdir=str(path),
@@ -360,7 +368,7 @@ class Orchestrator:
                         (res.usage.input_tokens, res.usage.output_tokens, res.usage.cache_read_tokens,
                          res.usage.cache_write_tokens, f"{status}; subscription billing unverified", ledger_id))
                     self.store.save_supervisor_call(pid, key, worker, status,
-                        res.model_dump() if status in ("complete", "failed") else None, ledger_id)
+                        res.model_dump() if status in ("complete", "failed") else None, ledger_id, logical_key=logical)
                 if unsafe:
                     raise SecurityHalt("supervisor modified files/controls or returned suspected secrets")
                 if res.rate_limited:
