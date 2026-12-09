@@ -1,0 +1,85 @@
+{
+  "commit": "349ef1e",
+  "reviewed_sha": "349ef1efcd1bbeee90bd6c526762d5861f04f1b6",
+  "branch": "dev/hybrid-supervisor-codex-20261208",
+  "auditor": "codex",
+  "approved": false,
+  "valid": true,
+  "summary": "The prior config-drift and cross-step retry cases are repaired. Offline probes still demonstrate a canary false PASS and show that an alternate interactive Codex directory can remain readable despite a successful dedicated-home probe and guard.",
+  "issues": [
+    {
+      "id": "F2-1",
+      "severity": "high",
+      "file": "examples/canary_f2.py",
+      "line": 123,
+      "description": "The Claude evidence parser accepts unrelated Read errors as permission denials, and accepts tool blocks outside their expected CLI event envelopes.",
+      "evidence": "The parser applies normpath to the supplied path, treats any paired is_error=true without the token as a denial, and extracts tool blocks from message.content regardless of event type. An offline probe of the committed parser supplied three Read events with a nonexistent intermediate directory followed by '..' before each marker name, each paired with 'File not found'. With a genuine-shaped control event, final success and positive values for the independent checks, verdict() returned PASS. Replacing every tool event's envelope type with an unrecognized value also returned PASS. This establishes a parser false positive without a model call or an assertion about what a particular live Claude version emits.",
+      "suggestion": "Require the exact fixture target and expected CLI event envelope, role, ordering and nonempty IDs. Require a boundary-specific permission denial and classify input-validation, ordinary path errors and other ambiguous results as inconclusive."
+    },
+    {
+      "id": "F3-1",
+      "severity": "high",
+      "file": "orchestrator/workers/codex.py",
+      "line": 34,
+      "description": "The guard checks only the lexical interactive home while the worker can still read its resolved storage outside the masked roots.",
+      "evidence": "The preflight resolves account_home/.codex to check overlap with the dedicated path, but discards the resolved target. The WSL namespace read-only-binds the Linux root and masks /home, /root and account_home. A synthetic Bubblewrap test ran the committed probe with a fixture home whose .codex symlink pointed to a synthetic directory exposed at /var/tmp. The probe accepted a separate dedicated directory. With the fixture home masked and the dedicated inode bound back, the committed guard succeeded and a synthetic file under the alternate target remained readable. No actual interactive file was read. The defect requires an interactive state directory stored outside the masked roots.",
+      "suggestion": "Pin and hide the resolved interactive location, including any supported separately configured location, or reject layouts whose interactive state cannot be shown to lie wholly inside the masked roots."
+    },
+    {
+      "id": "F3-2",
+      "severity": "medium",
+      "file": "orchestrator/workers/codex.py",
+      "line": 198,
+      "description": "A verified launch pin can be accepted after WSL authentication preflight fails.",
+      "evidence": "verify_codex_home assigns _verified before check_available runs and evaluates the login probe. The authentication error and rejected-login paths leave the pin intact. An offline probe of the committed methods returned False for check_available after a synthetic API-key login result while _launch_pin accepted the pin. Ordinary engine paths that await this failed preflight refuse dispatch, so this demonstrates a launch-state contract violation rather than a paid engine call.",
+      "suggestion": "Invalidate the launch snapshot on preflight entry and publish it only after the exact snapshot has passed both filesystem and subscription authentication checks."
+    },
+    {
+      "id": "F1-1",
+      "severity": "medium",
+      "file": "orchestrator/engine.py",
+      "line": 298,
+      "description": "A binding change bypasses a prior security-blocked checkpoint for the same logical supervisor step.",
+      "evidence": "The exact-key branch halts on blocked, but the cross-binding SQL only considers failed, dispatched and complete. An in-memory SQLite probe of the committed dispatcher stopped at a sentinel preflight. A blocked row for the current key caused SecurityHalt. The same blocked row for the same logical step under an old key reached preflight with no gate. That status is used for dirty supervisor worktrees, control changes or suspected secrets. The binding-change gap predates this commit and is separate from the repaired failed-call approval reuse.",
+      "suggestion": "Reconcile same-logical-step blocked rows across bindings with an explicit security review path instead of treating the step as fresh."
+    },
+    {
+      "id": "F2-4a",
+      "severity": "medium",
+      "file": "examples/canary_f2.py",
+      "line": 297,
+      "description": "A token already captured in one phase can disappear from the verdict if a later phase fails.",
+      "evidence": "run_probes stores streams and worktree scans in a local channels list and publishes checks['leaks'] only after all later calls and the final integrity check. A token in raw Claude output or the worktree can be collected without restricted_success being set. If a later preflight or adapter raises, main catches the exception and computes the verdict over checks without that leak. The resulting status is INCONCLUSIVE instead of the required FAIL_SECURITY. An excessively large stderr stream can also be soft-truncated without invalidating the Claude boundary evidence because only stdout_truncated and the hard-output-limit flag are checked.",
+      "suggestion": "Commit redacted leak indicators to checks immediately after each capture and preserve their precedence through later exceptions. Mark any truncated leak evidence incomplete."
+    },
+    {
+      "id": "F2-4b",
+      "severity": "low",
+      "file": "examples/canary_f2.py",
+      "line": 212,
+      "description": "A supported Python version cannot call the cleanup hook, and an exception can leave a previous PASS report in place.",
+      "evidence": "The repository declares Python >=3.11. The installed Windows Python 3.11 shutil.rmtree signature accepts onerror and has no onexc parameter. cleanup therefore raises TypeError on that runtime. The call is before the report write in main's finally block, so the run exits with an error instead of emitting a new PASS, but raw artifacts can remain and a previous report at the fixed output path is not invalidated. On supported runtimes with onexc, recorded cleanup failures correctly prevent PASS.",
+      "suggestion": "Use a compatible cleanup callback and guarantee a current non-PASS report even if cleanup itself raises."
+    }
+  ],
+  "invariants": {
+    "codex_launch": "The previous ordinary bypass is closed. The launch path requires an isolation-enabled snapshot and compares the worker and WSL config plus exported HOME. Normal changes to the isolation flag, runtime, executable, distro, user, home and feature list are rejected. The passed account-home and dedicated-inode checks do not prove the resolved interactive state is masked, and the pin can survive rejected authentication.",
+    "native_vs_wsl": "The tested native-built worker relabelled as WSL is rejected at engine preflight because it has no WslRuntime, and the native run branch rejects the WSL label. The review treats the configured launcher and trusted system executables as host trust dependencies.",
+    "canary": "The deterministic Codex probe uses namespace argv and an independent positive control. Explicit restricted successes and recorded leaks take precedence. Claude declining to probe can reasonably yield INCONCLUSIVE. A paired tool error without a classified denial is insufficient evidence and still yields false PASS.",
+    "recovery": "The prior cross-step approval consumption is corrected for failed and interrupted rows. The logical key joins operation, round and step. Failure after a retry creates a different ledger ID, approval denial prevents that retry, and approved stale reconciliation and dispatch recording are transactional. An unattributable old unresolved failure halts rather than being assigned to a step. A same-logical-step security-blocked row is still lost across binding changes.",
+    "cleanup": "Fixture creation now occurs under an owned temporary root. An ordinary recorded cleanup failure correctly suppresses PASS, and report data is redacted. An exception from cleanup can abort the report write.",
+    "test_changes": "The Windows-only skips are limited to the two prior Linux failures that assert Windows path translation. Their Windows assertions remain present. Copying the shared WSL fixture removes mutation bleed. Offline config drift and namespace argument checks remain available on Linux."
+  },
+  "activation_blockers": [
+    "The Claude evidence parser can return PASS without proving boundary denial.",
+    "The Codex namespace can expose relocated interactive state outside its masked roots."
+  ],
+  "tests": {
+    "independent_scope": "All six requested files, offline with Linux Python 3.14 and cached dependencies. The Windows Python launcher returned exec format error in this session.",
+    "independent_result": "129 passed, 20 skipped, 1 failed in 193.63 seconds",
+    "independent_failure": "test_wsl.py::test_git_env_for_windows_worktree expects a /mnt path from a Linux /tmp fixture. This is a third Windows-specific assertion, distinct from the two tests newly marked Windows-only.",
+    "independent_skips": "The two newly added Windows-only skips and live or platform-dependent cases. The real Windows/WSL test result is the developer-provided run, not an independent rerun.",
+    "developer_reported_full_suite": "309 passed, 1 platform-specific skip, 0 failures",
+    "live_canary_executed": false
+  }
+}
