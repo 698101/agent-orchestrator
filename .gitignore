@@ -5,3 +5,36 @@ __pycache__/
 demo-runs/
 local.toml
 *.stackdump
+.dev-artifacts/
+
+# credentials and private local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+auth.json
+.credentials.json
+credentials*
+secrets*
+.claude/
+.codex/
+.codex-orch/
+canary-f2-result.json
+
+# datasets, databases, logs, environments
+/data/
+*.parquet
+*.db
+*.db-*
+*.sqlite*
+*.log
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.idea/
+.vscode/

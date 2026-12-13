@@ -10,8 +10,67 @@ The supervisor is currently a deterministic **MockSupervisor**. Optionally it ru
 them offline. Nothing makes paid API calls. The workers run through their official
 CLIs on your existing subscriptions.
 
-> Scope: orchestration infrastructure only. No trading system yet, and live trading
+> **Status: frozen.** The latest independent audit of the hybrid supervisor returned **NOT APPROVED** (2 high, 3 medium,
+> 1 low finding open). Do not activate it, run the live canary, run it on another project or merge the development
+> branch into `main`. See [Project status](#project-status).
+
+> Scope: orchestration infrastructure only. It contains no trading system, and live trading
 > is actively blocked (see Security).
+
+## Vision and repositories
+
+The long-term goal is an AI-driven systematic research platform ("AI hedge fund"). AI agents will propose, implement
+and test investment strategies, and an independent, reproducible validation pipeline decides what survives.
+
+| Repository | Purpose | State |
+|---|---|---|
+| `agent-orchestrator` (this one) | Coordinates Claude Code and Codex as coding agents, with sandboxing, cross-review, budgets and approval gates | **Frozen** |
+| [`quant-research`](https://github.com/698101/quant-research) | Point-in-time market data, quality checks, backtester and metrics | Active development, manually supervised; its audit is also not approved yet |
+
+New contributors should normally start with `quant-research`.
+
+## Project status
+
+| Branch | Content | Review |
+|---|---|---|
+| `main` | Orchestrator with the mock supervisor, sandboxed validation and trusted acceptance harness | Final narrow Codex verification: no critical or high finding; two medium findings accepted as non-blocking ([docs/AUDIT.md](docs/AUDIT.md)) |
+| `dev/hybrid-supervisor-codex-20261208` | Adds the hybrid supervisor (Claude plans, Codex challenges) on subscription logins | Third audit: **NOT APPROVED**. Never activated, never merged |
+
+**Implemented:** planning and review loop, git-worktree isolation, SQLite state and recovery, budget ledger, WSL sandbox,
+hidden acceptance harness, mock and simulated supervisors. On the development branch also the hybrid supervisor and
+its canary script. The canary has never been run live.
+
+**Not done:** closing the six open findings, the live canary, activation, any autonomous project run.
+
+Open findings ([docs/SECURITY_FREEZE_HANDOVER.md](https://github.com/698101/agent-orchestrator/blob/dev/hybrid-supervisor-codex-20261208/docs/SECURITY_FREEZE_HANDOVER.md) has causes and fix directions):
+
+| ID | Severity | Finding |
+|---|---|---|
+| F2-1 | High | The canary's evidence parser accepts unrelated read errors as denials |
+| F3-1 | High | Interactive Codex state behind a symlink can stay readable inside the namespace |
+| F3-2 | Medium | The launch pin survives a failed authentication preflight |
+| F1-1 | Medium | Changing the binding bypasses a security-blocked checkpoint |
+| F2-4a | Medium | A leak captured early can be lost if a later phase raises |
+| F2-4b | Low | Cleanup is incompatible with Python 3.11 |
+
+**Roadmap:** frozen until the owner lifts the freeze; then fix the findings, re-audit, owner-approved canary,
+owner-approved merge, and only then supervised use on `quant-research`.
+
+## Repository structure
+
+```
+orchestrator/    engine, state, budget, security, validation, worktrees, CLI
+  workers/       Claude Code and Codex adapters, WSL runtime, fake worker
+  supervisor/    mock, simulated Anthropic and hybrid supervisors
+  sandbox/       WSL sandbox backend and acceptance harness
+tests/           unit, end-to-end and adversarial sandbox tests
+examples/        offline demo scenario, sample project, audit and canary scripts
+docs/            audits (reports are kept unmodified), design, operations, freeze handover
+```
+
+How the AI tools are used: Claude Code and Codex both implement; the one that did not write a change reviews it; Codex
+performs the independent audits; the owner approves merges, spending and activation. Contribution rules are in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Requirements
 
@@ -19,12 +78,23 @@ CLIs on your existing subscriptions.
 - git ≥ 2.30
 - Claude Code CLI logged in with a claude.ai subscription (`claude auth status` shows `"authMethod": "claude.ai"`).
 - Codex CLI logged in with ChatGPT (`codex login status`).
+- The sandbox tests need Windows with WSL 2 (Ubuntu, systemd, bubblewrap).
+
+Neither CLI login is needed to read the code, run the unit tests or run the offline demo.
+
+Several tests contain the original developer's WSL user name and paths, so expect failures in the WSL-dependent test
+files on another machine. The pure-Python tests and `py -m orchestrator demo` need no such setup, apart from the
+sandbox backend that the demo's validation uses.
 
 ## Quick start
 
 ```powershell
+git clone https://github.com/698101/agent-orchestrator.git
 cd agent-orchestrator
-py -m pytest -q                       # 184 tests: orchestration logic + adversarial tests on the real sandbox
+py -m venv .venv; .venv\Scripts\Activate.ps1
+py -m pip install -e ".[dev]"
+Copy-Item local.example.toml local.toml   # then set your own WSL distribution and user
+py -m pytest -q                       # orchestration logic + adversarial tests on the real sandbox (about 18 minutes)
 py -m orchestrator check-workers      # verifies both CLIs are installed + subscription-authenticated
 py -m orchestrator sandbox setup      # one-time: install the offline pytest toolchain into the WSL sandbox
 py -m orchestrator sandbox doctor     # verifies isolation limits are ACTUALLY enforced (fails closed if not)
@@ -239,7 +309,7 @@ Codex audits the orchestrator read-only (`py examples/independent_audit.py codex
 
 ## Tests
 
-`py -m pytest -q` runs 184 tests (1 skipped on Windows without symlink permission; junctions are tested instead). Orchestration-logic tests use fake workers on the gated host backend; the security suites (`test_sandbox_security`, `test_acceptance_integrity`, `test_global_registry`, `test_release_e2e`) run hostile code in the REAL WSL sandbox and check its effects from outside. There is no network and no paid API; the CLIs. They cover:
+`py -m pytest -q` runs the suite. Last full run on the development branch (`349ef1e`): 309 passed, 1 skipped (the skip occurs on Windows without symlink permission; junctions are tested instead). Orchestration-logic tests use fake workers on the gated host backend; the security suites (`test_sandbox_security`, `test_acceptance_integrity`, `test_global_registry`, `test_release_e2e`) run hostile code in the REAL WSL sandbox and check its effects from outside. There is no network and no paid API; the CLIs. They cover:
 
 - the full correction loop
 - real concurrency
